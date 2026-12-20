@@ -1,10 +1,10 @@
-;;; daemon-ctl.el --- Connect to emacs daemons from Emacs -*- lexical-binding: t; -*-
+;;; daemonctl.el --- Connect to emacs daemons from Emacs -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Aleksey Ganzha
 
 ;; Author: Aleksey Ganzha <aganzha@yandex.ru>
-;; URL https://github.com/aganzha/daemon-ctl
-;; Version: 0.1.0
+;; URL https://github.com/aganzha/daemonctl
+;; Version: 0.1.1
 ;; Package-Requires: ((emacs "30.2"))
 ;; Keywords: convenience, processes
 
@@ -26,65 +26,63 @@
 ;; Keywords: convenience, processes
 
 ;;; Commentary:
-;; Provides `daemon-ctl', which lists running emacs daemons (their
+;; Provides `daemonctl', which lists running emacs daemons (their
 ;; server sockets, discovered via `ps aux') in the
-(defun daemon-ctl--list-sockets ()
+(defun daemonctl--list-sockets ()
   "Return a list of socket paths of all running emacs daemons.
 May be empty when no daemon is running."
-  (let ((dir (daemon-ctl--socket-dir)))
+  (let ((dir (daemonctl--socket-dir)))
     (when (file-directory-p dir)
       (seq-filter
        #'file-socket-p
        (directory-files dir t)))))
-;; and `daemon-ctl-kill-daemon', an embark action which tells the
+;; and `daemonctl-kill-daemon', an embark action which tells the
 ;; selected daemon to kill itself.  There is no rename action: a
 ;; daemon name IS its socket name and cannot be renamed.
 ;;
 
 ;;; Code:
 
-(defvar embark-keymap-alist)
-
-(defgroup daemon-ctl nil
+(defgroup daemonctl nil
   "Control emacs daemons from Emacs."
   :group 'convenience)
 
-(defcustom daemon-ctl-emacsclient "emacsclient"
+(defcustom daemonctl-emacsclient "emacsclient"
   "Path to the emacsclient executable used to talk to daemons."
   :type 'string
-  :group 'daemon-ctl)
+  :group 'daemonctl)
 
-(defcustom daemon-ctl-emacs "emacs"
+(defcustom daemonctl-emacs "emacs"
   "Path to the emacs executable used to start new daemons."
   :type 'string
-  :group 'daemon-ctl)
+  :group 'daemonctl)
 
-(defcustom daemon-ctl-prompt "emacs daemon: "
+(defcustom daemonctl-prompt "emacs daemon: "
   "Minibuffer prompt."
   :type 'string
-  :group 'daemon-ctl)
+  :group 'daemonctl)
 
-(defcustom daemon-ctl-category 'daemon-ctl
-  "Completion category for `daemon-ctl' candidates.
+(defcustom daemonctl-category 'daemonctl
+  "Completion category for `daemonctl' candidates.
 Used to dispatch annotators and actions."
   :type 'symbol
-  :group 'daemon-ctl)
+  :group 'daemonctl)
 
-(defcustom daemon-ctl-socket-dir nil
+(defcustom daemonctl-socket-dir nil
   "Directory holding emacs server sockets.
 When nil, it is taken from `server-socket-dir' of the current
 instance, falling back to \"${TMPDIR:-/tmp}/emacs$UID\"."
   :type '(choice (const :tag "Derive automatically" nil)
                  (directory :tag "Directory"))
-  :group 'daemon-ctl)
+  :group 'daemonctl)
 
-(defcustom daemon-ctl-frame-undecorated t
+(defcustom daemonctl-frame-undecorated t
   "When non-nil, client frames of this daemon are undecorated.
 Added to `default-frame-alist' as (undecorated . VALUE)."
   :type 'boolean
-  :group 'daemon-ctl)
+  :group 'daemonctl)
 
-(defcustom daemon-ctl-frame-fullscreen 'maximized
+(defcustom daemonctl-frame-fullscreen 'maximized
   "Fullscreen mode for client frames of this daemon.
 Added to `default-frame-alist' as (fullscreen . FULLSCREEN).
 Nil means do not set it."
@@ -92,43 +90,43 @@ Nil means do not set it."
                  (const :tag "Maximized" maximized)
                  (const :tag "Fullboth" fullboth)
                  (const :tag "Fullscreen" fullscreen))
-  :group 'daemon-ctl)
+  :group 'daemonctl)
 
-(defcustom daemon-ctl-frame-alpha-background 1.0
+(defcustom daemonctl-frame-alpha-background 1.0
   "Alpha background for client frames of this daemon.
 Added to `default-frame-alist' as (alpha-background . VALUE)."
   :type 'number
-  :group 'daemon-ctl)
+  :group 'daemonctl)
 
-(defcustom daemon-ctl-frame-vertical-scroll-bars nil
+(defcustom daemonctl-frame-vertical-scroll-bars nil
   "Vertical scrollbars for client frames of this daemon.
 Added to `default-frame-alist' as (vertical-scroll-bars . VALUE)."
   :type '(choice (const :tag "No scrollbars" nil)
                  (const :tag "Show scrollbars" t)
                  (const :tag "Left" left)
                  (const :tag "Right" right))
-  :group 'daemon-ctl)
+  :group 'daemonctl)
 
-(defun daemon-ctl--apply-frame-params ()
-  "Apply `daemon-ctl-frame-*' defaults to `default-frame-alist'.
+(defun daemonctl--apply-frame-params ()
+  "Apply `daemonctl-frame-*' defaults to `default-frame-alist'.
 Only effective in a daemon: frames are created there, on the
 side, when `emacsclient -c' connects."
   (when (daemonp)
     (add-to-list 'default-frame-alist
-                 (cons 'undecorated daemon-ctl-frame-undecorated))
-    (when daemon-ctl-frame-fullscreen
+                 (cons 'undecorated daemonctl-frame-undecorated))
+    (when daemonctl-frame-fullscreen
       (add-to-list 'default-frame-alist
-                   (cons 'fullscreen daemon-ctl-frame-fullscreen)))
+                   (cons 'fullscreen daemonctl-frame-fullscreen)))
     (add-to-list 'default-frame-alist
                  (cons 'vertical-scroll-bars
-                       daemon-ctl-frame-vertical-scroll-bars))
-    (when daemon-ctl-frame-alpha-background
+                       daemonctl-frame-vertical-scroll-bars))
+    (when daemonctl-frame-alpha-background
       (add-to-list 'default-frame-alist
-                   (cons 'alpha-background daemon-ctl-frame-alpha-background)))))
+                   (cons 'alpha-background daemonctl-frame-alpha-background)))))
 
-(daemon-ctl--apply-frame-params)
+(daemonctl--apply-frame-params)
 
-(defun daemon-ctl--socket-indicator ()
+(defun daemonctl--socket-indicator ()
   "Mode-line element showing this instance's server socket, or \"\"."
   (if (daemonp)
       (propertize
@@ -137,37 +135,37 @@ side, when `emacsclient -c' connects."
        'help-echo "emacsclient server socket")
     ""))
 
-(defcustom daemon-ctl-mode-line-indicator t
+(defcustom daemonctl-mode-line-indicator t
   "Whether to show the server socket name in the mode line."
   :type 'boolean
-  :group 'daemon-ctl)
+  :group 'daemonctl)
 
-(defun daemon-ctl--update-mode-line ()
+(defun daemonctl--update-mode-line ()
   "Put the socket indicator at the end of the global mode line."
   (setq-default mode-line-misc-info
-                (delete '(:eval (daemon-ctl--socket-indicator))
+                (delete '(:eval (daemonctl--socket-indicator))
                         (default-value 'mode-line-misc-info)))
-  (when daemon-ctl-mode-line-indicator
+  (when daemonctl-mode-line-indicator
     (add-to-list 'mode-line-misc-info
-                 '(:eval (daemon-ctl--socket-indicator))
+                 '(:eval (daemonctl--socket-indicator))
                  'append))
   (dolist (f (frame-list))
     (force-mode-line-update t)))
 
-(defun daemon-ctl--enable-mode-line ()
+(defun daemonctl--enable-mode-line ()
   "Install the mode-line hook once the server may be running."
-  (remove-hook 'after-init-hook #'daemon-ctl--enable-mode-line)
+  (remove-hook 'after-init-hook #'daemonctl--enable-mode-line)
   (if (daemonp)
       (add-hook 'server-after-make-frame-hook
-                #'daemon-ctl--update-mode-line)
-    (daemon-ctl--update-mode-line)))
+                #'daemonctl--update-mode-line)
+    (daemonctl--update-mode-line)))
 
-(add-hook 'after-init-hook #'daemon-ctl--enable-mode-line)
+(add-hook 'after-init-hook #'daemonctl--enable-mode-line)
 
-(defvar daemon-ctl--alist nil
+(defvar daemonctl--alist nil
   "Alist of (display-string . socket-path).")
 
-(defun daemon-ctl--socket-p (file)
+(defun daemonctl--socket-p (file)
   "Return non-nil if FILE is a socket.
 Uses `file-socket-p' when available, falls back to inspecting
 the mode string of `file-attributes' (sockets start with `s')."
@@ -179,7 +177,7 @@ the mode string of `file-attributes' (sockets start with `s')."
              (> (length (nth 8 attrs)) 0)
              (eq (aref (nth 8 attrs) 0) ?s))))))
 
-(defun daemon-ctl--socket-type (file)
+(defun daemonctl--socket-type (file)
   "Describe what FILE looks like, for debugging."
   (let ((attrs (file-attributes file)))
     (cond
@@ -189,9 +187,9 @@ the mode string of `file-attributes' (sockets start with `s')."
       (format "mode=%S first-char=%c" (nth 8 attrs) (aref (nth 8 attrs) 0)))
      (t "symlink?"))))
 
-(defun daemon-ctl--socket-dir ()
+(defun daemonctl--socket-dir ()
   "Return the directory holding emacs server sockets."
-  (or daemon-ctl-socket-dir
+  (or daemonctl-socket-dir
       (expand-file-name
        "emacs"
        (or (getenv "XDG_RUNTIME_DIR")
@@ -199,25 +197,25 @@ the mode string of `file-attributes' (sockets start with `s')."
             (format "emacs%d" (user-uid))
             (or (getenv "TMPDIR") "/tmp"))))))
 
-(defun daemon-ctl--current-socket ()
+(defun daemonctl--current-socket ()
   "Socket path of the daemon this Emacs instance serves, or nil."
   (when (and (bound-and-true-p server-process)
              (process-live-p server-process)
              (boundp 'server-name))
-    (expand-file-name server-name (daemon-ctl--socket-dir))))
+    (expand-file-name server-name (daemonctl--socket-dir))))
 
-(defun daemon-ctl--list-socket-paths ()
+(defun daemonctl--list-socket-paths ()
   "Return a list of socket paths of all running emacs daemons.
 May be empty when no daemon is running.
 Daemons are discovered via `ps aux' (any `emacs' process running
 with a --daemon argument, incl. the plain `--daemon' form whose
 socket name is `server'), then mapped onto sockets in the
-directory returned by `daemon-ctl--socket-dir'."
-  (let* ((dir (daemon-ctl--socket-dir))
+directory returned by `daemonctl--socket-dir'."
+  (let* ((dir (daemonctl--socket-dir))
          (names nil)
          (ps-lines nil)
          (matched nil))
-    (message "daemon-ctl: socket dir = %S" dir)
+    (message "daemonctl: socket dir = %S" dir)
     (with-temp-buffer
       (insert (shell-command-to-string "ps aux"))
       (goto-char (point-min))
@@ -233,106 +231,106 @@ directory returned by `daemon-ctl--socket-dir'."
                         (match-string 2 args)
                         "server")
                     matched)
-              (message "daemon-ctl: ps line matched daemon: %S" args)))))
-      (message "daemon-ctl: emacs-looking ps lines:\n%s"
+              (message "daemonctl: ps line matched daemon: %S" args)))))
+      (message "daemonctl: emacs-looking ps lines:\n%s"
                (mapconcat (lambda (l) (format "  %S" l)) (nreverse ps-lines) "\n"))
-      (message "daemon-ctl: daemon names from ps: %S" (reverse matched)))
+      (message "daemonctl: daemon names from ps: %S" (reverse matched)))
     (setq names (nreverse matched))
     (let ((paths (mapcar (lambda (name)
                            (expand-file-name name dir))
                          names)))
-      (message "daemon-ctl: candidate socket paths: %S" paths)
-      (message "daemon-ctl: dir contents: %S"
+      (message "daemonctl: candidate socket paths: %S" paths)
+      (message "daemonctl: dir contents: %S"
                (and (file-directory-p dir)
                     (directory-files dir)))
-      (message "daemon-ctl: socket probes: %S"
+      (message "daemonctl: socket probes: %S"
                (mapcar (lambda (p)
                          (cons (file-name-nondirectory p)
-                               (daemon-ctl--socket-type p)))
+                               (daemonctl--socket-type p)))
                        paths))
-      (let ((result (seq-filter #'daemon-ctl--socket-p paths)))
-        (message "daemon-ctl: found %d socket(s): %S" (length result) result)
+      (let ((result (seq-filter #'daemonctl--socket-p paths)))
+        (message "daemonctl: found %d socket(s): %S" (length result) result)
         result))))
 
-(defun daemon-ctl--list-sockets ()
+(defun daemonctl--list-sockets ()
   "Return a list of daemon socket names (no directory part)."
-  (mapcar #'file-name-nondirectory (daemon-ctl--list-socket-paths)))
+  (mapcar #'file-name-nondirectory (daemonctl--list-socket-paths)))
 
-(defun daemon-ctl--daemons ()
+(defun daemonctl--daemons ()
   "Return an alist of (display-string . socket-path) for running daemons.
 All daemons are listed, including the one the current instance is
 a client of."
   (mapcar
    (lambda (socket)
      (cons (propertize (file-name-nondirectory socket)
-                       'daemon-ctl--socket socket)
+                       'daemonctl--socket socket)
            socket))
-   (daemon-ctl--list-socket-paths)))
+   (daemonctl--list-socket-paths)))
 
-(defun daemon-ctl--attach (socket)
+(defun daemonctl--attach (socket)
   "Start an external emacsclient for the daemon listening on SOCKET."
   (call-process-shell-command
    (format "emacsclient -n -c -s %s &" (shell-quote-argument socket))
    nil 0))
 
 
-(defun daemon-ctl--completion-table (cands)
+(defun daemonctl--completion-table (cands)
   "Return a completion table for candidate strings CANDS
-with completion category `daemon-ctl-category'."
+with completion category `daemonctl-category'."
   (lambda (str pred action)
     (if (eq action 'metadata)
-        `(metadata (category . ,daemon-ctl-category))
+        `(metadata (category . ,daemonctl-category))
       (complete-with-action action cands str pred))))
 
-(defun daemon-ctl--wait-for-daemon (name)
+(defun daemonctl--wait-for-daemon (name)
   "Wait for daemon NAME's socket to appear and report the result."
-  (let ((socket (expand-file-name name (daemon-ctl--socket-dir)))
+  (let ((socket (expand-file-name name (daemonctl--socket-dir)))
         (deadline (+ (float-time) 15.0)))
     (while (and (< (float-time) deadline)
-                (not (daemon-ctl--socket-p socket)))
+                (not (daemonctl--socket-p socket)))
       (sit-for 0.25))
-    (if (daemon-ctl--socket-p socket)
-        (message "daemon-ctl: daemon %s is up" name)
-      (message "daemon-ctl: daemon %s did not come up in time (see *daemon-ctl*)"
+    (if (daemonctl--socket-p socket)
+        (message "daemonctl: daemon %s is up" name)
+      (message "daemonctl: daemon %s did not come up in time (see *daemonctl*)"
                name))))
 
-(defun daemon-ctl-new-daemon ()
+(defun daemonctl-new-daemon ()
   "Prompt for a name and start a new emacs daemon.
-Can be called directly, or pressed as \[daemon-ctl-new-daemon] inside the
-`daemon-ctl' completion minibuffer.  Display-related variables are
+Can be called directly, or pressed as \[daemonctl-new-daemon] inside the
+`daemonctl' completion minibuffer.  Display-related variables are
 stripped from the child environment, so the daemon stays truly
 headless -- a pgtk daemon that inherits DISPLAY/WAYLAND_DISPLAY
 connects to GTK right away and dies when its first client frame
 fails."
   (interactive)
-  (message "daemon-ctl: new-daemon requested")
+  (message "daemonctl: new-daemon requested")
   (if (minibufferp)
       (progn
-        (message "daemon-ctl: exiting daemon-ctl minibuffer first")
+        (message "daemonctl: exiting daemonctl minibuffer first")
         ;; schedule BEFORE exiting: `exit-minibuffer' throws, so any
         ;; code after it in this command would never run.
-        (run-at-time 0 nil #'daemon-ctl--new-daemon-at-top)
+        (run-at-time 0 nil #'daemonctl--new-daemon-at-top)
         ;; clear the input so finishing the minibuffer attaches nothing
         (delete-minibuffer-contents)
         (exit-minibuffer))
-    (daemon-ctl--new-daemon-at-top)))
+    (daemonctl--new-daemon-at-top)))
 
-(defun daemon-ctl--new-daemon-at-top ()
+(defun daemonctl--new-daemon-at-top ()
   "Prompt for a name and start a new emacs daemon.
 Display-related variables are stripped from the child
 environment, so the daemon stays truly headless -- a pgtk daemon
 that inherits DISPLAY/WAYLAND_DISPLAY connects to GTK right away
 and dies when its first client frame fails."
   (let* ((name (string-trim (read-from-minibuffer "New emacs daemon name: ")))
-         (existing (mapcar #'file-name-nondirectory (daemon-ctl--list-sockets))))
-    (message "daemon-ctl: new-daemon name=%S existing=%S" name existing)
+         (existing (mapcar #'file-name-nondirectory (daemonctl--list-sockets))))
+    (message "daemonctl: new-daemon name=%S existing=%S" name existing)
     (when (string-empty-p name)
       (user-error "Daemon name must not be empty"))
     ;; guard against junk sneaking in (e.g. a prefilled nested minibuffer):
     ;; a daemon name is a socket name, so it must be a simple token
     (unless (string-match-p "\\`[A-Za-z0-9_.-]+\\'" name)
       (user-error "Daemon name must contain only letters, digits, '.', '_' or '-'. Got: %S" name))
-    (when (member name (mapcar #'file-name-nondirectory (daemon-ctl--list-sockets)))
+    (when (member name (mapcar #'file-name-nondirectory (daemonctl--list-sockets)))
       (user-error "Daemon %s already exists" name))
     (let ((process-environment
            (seq-filter
@@ -342,69 +340,69 @@ and dies when its first client frame fails."
                          "\\`\\(DISPLAY\\|WAYLAND_DISPLAY\\|GDK_BACKEND\\|XDG_SESSION_TYPE\\|QT_QPA_PLATFORM\\)\\(=\\|\\'\\)"
                          var))))
             process-environment)))
-      (start-process "daemon-ctl-new" "*daemon-ctl*"
-                     daemon-ctl-emacs (concat "--daemon=" name)))
-    (daemon-ctl--wait-for-daemon name)))
+      (start-process "daemonctl-new" "*daemonctl*"
+                     daemonctl-emacs (concat "--daemon=" name)))
+    (daemonctl--wait-for-daemon name)))
 
 ;;;###autoload
-(defun daemon-ctl ()
+(defun daemonctl ()
   "Select an emacs daemon and open a new client frame for it.
 
 RET (or any selection) opens a new emacsclient frame for the
-chosen daemon.  While the completion list is shown, \[daemon-ctl-new-daemon]
-starts a new daemon and \[daemon-ctl--kill-daemon] kills the one under point
+chosen daemon.  While the completion list is shown, \[daemonctl-new-daemon]
+starts a new daemon and \[daemonctl--kill-daemon] kills the one under point
 without leaving the minibuffer.  When no daemon is running, offer
 to start one."
   (interactive)
-  (let ((daemons (daemon-ctl--daemons)))
+  (let ((daemons (daemonctl--daemons)))
     (when (null daemons)
       (if (y-or-n-p "No running emacs daemons.  Start a new one? ")
-	          (daemon-ctl-new-daemon)
+	          (daemonctl-new-daemon)
 	        (user-error "No running emacs daemons found")))
-    (setq daemon-ctl--alist daemons)
-    (message "daemon-ctl: candidates=%S" (mapcar #'car daemons))
+    (setq daemonctl--alist daemons)
+    (message "daemonctl: candidates=%S" (mapcar #'car daemons))
     (when-let ((choice
                 (minibuffer-with-setup-hook
                     (lambda ()
-                      (message "daemon-ctl: binding C-c (create) / C-k (kill) in minibuffer")
+                      (message "daemonctl: binding M-c (create) or M-n (new) / M-k (kill) in minibuffer")
                       ;; `minibuffer-local-map' is the common ancestor:
                       ;; vertico-map (and mct, icomplete, ...) inherit
                       ;; from it, as does the default completion map.
                       ;; Binding here works in every completion UI.
-                      (define-key minibuffer-local-map (kbd "M-c") #'daemon-ctl-new-daemon)
-                      (define-key minibuffer-local-map (kbd "M-n") #'daemon-ctl-new-daemon)
-                      (define-key minibuffer-local-map (kbd "M-k") #'daemon-ctl--kill-from-minibuffer)
+                      (define-key minibuffer-local-map (kbd "M-c") #'daemonctl-new-daemon)
+                      (define-key minibuffer-local-map (kbd "M-n") #'daemonctl-new-daemon)
+                      (define-key minibuffer-local-map (kbd "M-k") #'daemonctl--kill-from-minibuffer)
                       ;; in the *Completions* buffer: C-k kills the candidate
                       ;; under point (see its docstring).  Harmless in other
                       ;; completions' buffers: not daemon candidates -> message.
-                      (define-key completion-list-mode-map (kbd "M-k") #'daemon-ctl--kill-from-completions))
+                      (define-key completion-list-mode-map (kbd "M-k") #'daemonctl--kill-from-completions))
                   (completing-read
-                   daemon-ctl-prompt
-                   (daemon-ctl--completion-table (mapcar #'car daemons))
+                   daemonctl-prompt
+                   (daemonctl--completion-table (mapcar #'car daemons))
                    nil t nil
-                   'daemon-ctl-history))))
-      (message "daemon-ctl: choice=%S" choice)
+                   'daemonctl-history))))
+      (message "daemonctl: choice=%S" choice)
       (when-let ((entry (assoc choice daemons)))
-        (daemon-ctl--attach (cdr entry))))))
+        (daemonctl--attach (cdr entry))))))
 
-(defun daemon-ctl--kill-from-minibuffer ()
+(defun daemonctl--kill-from-minibuffer ()
   "Kill the daemon selected by the minibuffer input.
 If the input is not an unambiguous daemon name, exit the
 completion minibuffer and ask explicitly which daemon to kill."
   (interactive)
-  (let ((target (daemon-ctl--selected-candidate)))
-    (message "daemon-ctl: k pressed, selected candidate=%S" target)
+  (let ((target (daemonctl--selected-candidate)))
+    (message "daemonctl: k pressed, selected candidate=%S" target)
     ;; schedule BEFORE exiting: `exit-minibuffer' throws, so any
     ;; code after it in this command would never run.
     (if target
-        (run-at-time 0 nil #'daemon-ctl--kill-daemon target)
+        (run-at-time 0 nil #'daemonctl--kill-daemon target)
       ;; empty or ambiguous input: no target, nothing to kill
-      (message "daemon-ctl: no unambiguous daemon selected -- not killing anything"))
+      (message "daemonctl: no unambiguous daemon selected -- not killing anything"))
     ;; clear the input so finishing the minibuffer attaches nothing
     (delete-minibuffer-contents)
     (exit-minibuffer)))
 
-(defun daemon-ctl--selected-candidate ()
+(defun daemonctl--selected-candidate ()
   "Return the daemon selected by the minibuffer input, or nil.
 
 The base completion machinery exposes exactly one selection: the
@@ -412,67 +410,67 @@ minibuffer input.  If the input names a daemon, that one is used;
 if it's a unique prefix, that daemon; if it is empty or
 ambiguous, nil -- the caller must ask, never guess."
   (let* ((input (minibuffer-contents-no-properties))
-         (exact (assoc input daemon-ctl--alist)))
+         (exact (assoc input daemonctl--alist)))
     (cond
      (exact
-      (message "daemon-ctl: selection by input: %s" input)
+      (message "daemonctl: selection by input: %s" input)
       input)
      ((string-empty-p input)
-      (message "daemon-ctl: empty input -- no selection")
+      (message "daemonctl: empty input -- no selection")
       nil)
      (t
       (pcase-let* ((matches (mapcar #'car
                                     (seq-filter (lambda (e)
                                                   (string-prefix-p input (car e)))
-                                                daemon-ctl--alist)))
+                                                daemonctl--alist)))
                    (`(,single) matches))
         (cond
          (single
-          (message "daemon-ctl: unique prefix %S -> %s" input single)
+          (message "daemonctl: unique prefix %S -> %s" input single)
           single)
          (matches
-          (message "daemon-ctl: ambiguous prefix %S matches %S -- no selection"
+          (message "daemonctl: ambiguous prefix %S matches %S -- no selection"
                    input (car matches))
           nil)
          (t
-          (message "daemon-ctl: input %S matches nothing" input)
+          (message "daemonctl: input %S matches nothing" input)
           nil)))))))
 
 
 
-(defun daemon-ctl--kill-from-completions ()
+(defun daemonctl--kill-from-completions ()
   "Kill the daemon candidate under point in the *Completions* buffer.
 Bound in `completion-list-mode-map': candidates are propertized
-with `daemon-ctl--socket', so the target is read straight from
-the text property under point.  If point is not on a daemon-ctl
+with `daemonctl--socket', so the target is read straight from
+the text property under point.  If point is not on a daemonctl
 candidate, nothing is killed."
   (interactive)
-  (let* ((cand (or (get-text-property (point) 'daemon-ctl--socket)
+  (let* ((cand (or (get-text-property (point) 'daemonctl--socket)
                    ;; base completion also propertizes candidates:
                    (get-text-property (point) 'completion--string)))
          (name (and cand (file-name-nondirectory cand))))
-    (message "daemon-ctl: k in completions buffer, candidate=%S" name)
-    (if (and name (assoc name daemon-ctl--alist))
-        (daemon-ctl--kill-daemon name)
-      (message "daemon-ctl: point is not on a daemon-ctl candidate -- not killing anything"))))
+    (message "daemonctl: k in completions buffer, candidate=%S" name)
+    (if (and name (assoc name daemonctl--alist))
+        (daemonctl--kill-daemon name)
+      (message "daemonctl: point is not on a daemonctl candidate -- not killing anything"))))
 
-(defun daemon-ctl--kill-daemon (target)
+(defun daemonctl--kill-daemon (target)
   "Kill the emacs daemon of candidate TARGET.
 
-TARGET is the display string of a `daemon-ctl' candidate; the
+TARGET is the display string of a `daemonctl' candidate; the
 corresponding daemon is told to kill itself.  Asks for
 confirmation first."
   (interactive "sDaemon to kill: ")
-  (message "daemon-ctl: kill-daemon target=%S alist=%S" target daemon-ctl--alist)
-  (let ((socket (or (cdr (assoc target daemon-ctl--alist))
+  (message "daemonctl: kill-daemon target=%S alist=%S" target daemonctl--alist)
+  (let ((socket (or (cdr (assoc target daemonctl--alist))
                     (user-error "No such emacs daemon: %s" target))))
     (when (yes-or-no-p (format "Kill emacs daemon %s? " (file-name-nondirectory socket)))
-      (message "daemon-ctl: confirmed, sending quit to socket=%s" socket)
-      (start-process "daemon-ctl-kill" "*daemon-ctl*"
-                     daemon-ctl-emacsclient
+      (message "daemonctl: confirmed, sending quit to socket=%s" socket)
+      (start-process "daemonctl-kill" "*daemonctl*"
+                     daemonctl-emacsclient
                      "-s" socket "-e" "(save-buffers-kill-emacs)")
-      (message "daemon-ctl: asked daemon %s to quit"
+      (message "daemonctl: asked daemon %s to quit"
                (file-name-nondirectory socket)))))
 
-(provide 'daemon-ctl)
-;;; daemon-ctl.el ends here
+(provide 'daemonctl)
+;;; daemonctl.el ends here
