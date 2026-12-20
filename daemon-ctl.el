@@ -366,17 +366,18 @@ to start one."
     (when-let ((choice
                 (minibuffer-with-setup-hook
                     (lambda ()
-                      (message "daemon-ctl: binding n/k in minibuffer")
+                      (message "daemon-ctl: binding C-c (create) / C-k (kill) in minibuffer")
                       ;; `minibuffer-local-map' is the common ancestor:
                       ;; vertico-map (and mct, icomplete, ...) inherit
                       ;; from it, as does the default completion map.
                       ;; Binding here works in every completion UI.
-                      (define-key minibuffer-local-map "n" #'daemon-ctl-new-daemon)
-                      (define-key minibuffer-local-map "k" #'daemon-ctl--kill-from-minibuffer)
-                      ;; in the *Completions* buffer: k kills the candidate
+                      (define-key minibuffer-local-map (kbd "M-c") #'daemon-ctl-new-daemon)
+                      (define-key minibuffer-local-map (kbd "M-n") #'daemon-ctl-new-daemon)
+                      (define-key minibuffer-local-map (kbd "M-k") #'daemon-ctl--kill-from-minibuffer)
+                      ;; in the *Completions* buffer: C-k kills the candidate
                       ;; under point (see its docstring).  Harmless in other
-                      ;; completions' buffers: falls back to asking.
-                      (define-key completion-list-mode-map "k" #'daemon-ctl--kill-from-completions))
+                      ;; completions' buffers: not daemon candidates -> message.
+                      (define-key completion-list-mode-map (kbd "M-k") #'daemon-ctl--kill-from-completions))
                   (completing-read
                    daemon-ctl-prompt
                    (daemon-ctl--completion-table (mapcar #'car daemons))
