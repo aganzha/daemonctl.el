@@ -383,7 +383,10 @@ to start one."
                    'daemonctl-history))))
       (message "daemonctl: choice=%S" choice)
       (when-let ((entry (assoc choice daemons)))
-        (daemonctl--attach (cdr entry))))))
+        (let ((socket (cdr entry)))
+          (if (equal socket (daemonctl--current-socket))
+              (message "daemonctl: %s is the daemon this Emacs is already connected to; not attaching" (file-name-nondirectory socket))
+            (daemonctl--attach socket)))))))
 
 (defun daemonctl--kill-from-minibuffer ()
   "Kill the daemon selected by the minibuffer input.
