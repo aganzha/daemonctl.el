@@ -78,6 +78,56 @@ instance, falling back to \"${TMPDIR:-/tmp}/emacs$UID\"."
                  (directory :tag "Directory"))
   :group 'daemon-ctl)
 
+(defcustom daemon-ctl-frame-undecorated t
+  "When non-nil, client frames of this daemon are undecorated.
+Added to `default-frame-alist' as (undecorated . VALUE)."
+  :type 'boolean
+  :group 'daemon-ctl)
+
+(defcustom daemon-ctl-frame-fullscreen 'maximized
+  "Fullscreen mode for client frames of this daemon.
+Added to `default-frame-alist' as (fullscreen . FULLSCREEN).
+Nil means do not set it."
+  :type '(choice (const :tag "Don't set" nil)
+                 (const :tag "Maximized" maximized)
+                 (const :tag "Fullboth" fullboth)
+                 (const :tag "Fullscreen" fullscreen))
+  :group 'daemon-ctl)
+
+(defcustom daemon-ctl-frame-alpha-background 1.0
+  "Alpha background for client frames of this daemon.
+Added to `default-frame-alist' as (alpha-background . VALUE)."
+  :type 'number
+  :group 'daemon-ctl)
+
+(defcustom daemon-ctl-frame-vertical-scroll-bars nil
+  "Vertical scrollbars for client frames of this daemon.
+Added to `default-frame-alist' as (vertical-scroll-bars . VALUE)."
+  :type '(choice (const :tag "No scrollbars" nil)
+                 (const :tag "Show scrollbars" t)
+                 (const :tag "Left" left)
+                 (const :tag "Right" right))
+  :group 'daemon-ctl)
+
+(defun daemon-ctl--apply-frame-params ()
+  "Apply `daemon-ctl-frame-*' defaults to `default-frame-alist'.
+Only effective in a daemon: frames are created there, on the
+side, when `emacsclient -c' connects."
+  (when (daemonp)
+    (add-to-list 'default-frame-alist
+                 (cons 'undecorated daemon-ctl-frame-undecorated))
+    (when daemon-ctl-frame-fullscreen
+      (add-to-list 'default-frame-alist
+                   (cons 'fullscreen daemon-ctl-frame-fullscreen)))
+    (add-to-list 'default-frame-alist
+                 (cons 'vertical-scroll-bars
+                       daemon-ctl-frame-vertical-scroll-bars))
+    (when daemon-ctl-frame-alpha-background
+      (add-to-list 'default-frame-alist
+                   (cons 'alpha-background daemon-ctl-frame-alpha-background)))))
+
+(daemon-ctl--apply-frame-params)
+
 (defvar daemon-ctl--alist nil
   "Alist of (display-string . socket-path).")
 
