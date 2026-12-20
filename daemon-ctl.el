@@ -66,7 +66,7 @@ May be empty when no daemon is running."
 
 (defcustom daemon-ctl-category 'daemon-ctl
   "Completion category for `daemon-ctl' candidates.
-Used by marginalia and embark to dispatch annotators/actions."
+Used to dispatch annotators and actions."
   :type 'symbol
   :group 'daemon-ctl)
 
@@ -296,19 +296,26 @@ with completion category `daemon-ctl-category'."
       (message "daemon-ctl: daemon %s did not come up in time (see *daemon-ctl*)"
                name))))
 
-(defun daemon-ctl-new-daemon (&optional _target)
-  "Prompt for a name and start a new emacs daemon (embark action).
-Display-related variables are stripped from the child
-environment, so the daemon stays truly headless -- a pgtk daemon
-that inherits DISPLAY/WAYLAND_DISPLAY connects to GTK right away
-and dies when its first client frame fails."
+(defun daemon-ctl-new-daemon ()
+  "Prompt for a name and start a new emacs daemon.
+Can be called directly, or pressed as \[daemon-ctl-new-daemon] inside the
+`daemon-ctl' completion minibuffer.  Display-related variables are
+stripped from the child environment, so the daemon stays truly
+headless -- a pgtk daemon that inherits DISPLAY/WAYLAND_DISPLAY
+connects to GTK right away and dies when its first client frame
+fails."
   (interactive)
-  ;; NOTE: when fired as an embark action, embark runs the command right
-  ;; after its own minibuffer setup with a pre-filled minibuffer and a
-  ;; post-command-hook; a prompt opened in that state gets killed
-  ;; instantly by that hook and returns the leftover text (the embark
-  ;; target).  So instead of prompting, always schedule at top level.
-  (run-at-time 0 nil #'daemon-ctl--new-daemon-at-top))
+  (message "daemon-ctl: new-daemon requested")
+  (if (minibufferp)
+      (progn
+        (message "daemon-ctl: exiting daemon-ctl minibuffer first")
+        ;; schedule BEFORE exiting: `exit-minibuffer' throws, so any
+        ;; code after it in this command would never run.
+        (run-at-time 0 nil #'daemon-ctl--new-daemon-at-top)
+        ;; clear the input so finishing the minibuffer attaches nothing
+        (delete-minibuffer-contents)
+        (exit-minibuffer))
+    (daemon-ctl--new-daemon-at-top)))
 
 (defun daemon-ctl--new-daemon-at-top ()
   "Prompt for a name and start a new emacs daemon.
@@ -316,7 +323,9 @@ Display-related variables are stripped from the child
 environment, so the daemon stays truly headless -- a pgtk daemon
 that inherits DISPLAY/WAYLAND_DISPLAY connects to GTK right away
 and dies when its first client frame fails."
-  (let* ((name (string-trim (read-from-minibuffer "New emacs daemon name: "))))
+  (let* ((name (string-trim (read-from-minibuffer "New emacs daemon name: ")))
+         (existing (mapcar #'file-name-nondirectory (daemon-ctl--list-sockets))))
+    (message "daemon-ctl: new-daemon name=%S existing=%S" name existing)
     (when (string-empty-p name)
       (user-error "Daemon name must not be empty"))
     ;; guard against junk sneaking in (e.g. a prefilled nested minibuffer):
@@ -340,49 +349,104 @@ and dies when its first client frame fails."
 ;;;###autoload
 (defun daemon-ctl ()
   "Select an emacs daemon and open a new client frame for it.
-When no daemon is running, offer to start one."
+
+RET (or any selection) opens a new emacsclient frame for the
+chosen daemon.  While the completion list is shown, \[daemon-ctl-new-daemon]
+starts a new daemon and \[daemon-ctl--kill-daemon] kills the one under point
+without leaving the minibuffer.  When no daemon is running, offer
+to start one."
   (interactive)
   (let ((daemons (daemon-ctl--daemons)))
     (when (null daemons)
       (if (y-or-n-p "No running emacs daemons.  Start a new one? ")
-          (daemon-ctl-new-daemon)
-        (user-error "No running emacs daemons found")))
+	          (daemon-ctl-new-daemon)
+	        (user-error "No running emacs daemons found")))
     (setq daemon-ctl--alist daemons)
+    (message "daemon-ctl: candidates=%S" (mapcar #'car daemons))
     (when-let ((choice
-                (completing-read
-                 daemon-ctl-prompt
-                 (daemon-ctl--completion-table (mapcar #'car daemons))
-                 nil t nil
-                 'daemon-ctl-history)))
+                (minibuffer-with-setup-hook
+                    (lambda ()
+                      (message "daemon-ctl: binding n/k in minibuffer")
+                      (define-key minibuffer-local-map "n" #'daemon-ctl-new-daemon)
+                      (define-key minibuffer-local-map "k" #'daemon-ctl--kill-from-minibuffer)
+                      ;; vertico (and friends) use their own keymap, not
+                      ;; minibuffer-local-map, so bind there too.
+                      (when (boundp 'vertico-map)
+                        (define-key vertico-map "n" #'daemon-ctl-new-daemon)
+                        (define-key vertico-map "k" #'daemon-ctl--kill-from-minibuffer)))
+                  (completing-read
+                   daemon-ctl-prompt
+                   (daemon-ctl--completion-table (mapcar #'car daemons))
+                   nil t nil
+                   'daemon-ctl-history))))
+      (message "daemon-ctl: choice=%S" choice)
       (when-let ((entry (assoc choice daemons)))
         (daemon-ctl--attach (cdr entry))))))
 
+(defun daemon-ctl--kill-from-minibuffer ()
+  "Kill the daemon whose candidate is currently selected.
+Intended to be bound inside the `daemon-ctl' minibuffer."
+  (interactive)
+  (let ((target (daemon-ctl--selected-candidate)))
+    (message "daemon-ctl: k pressed, selected candidate=%S" target)
+    (unless target
+      (user-error "daemon-ctl: no candidate selected"))
+    ;; schedule BEFORE exiting: `exit-minibuffer' throws, so any
+    ;; code after it in this command would never run.
+    (run-at-time 0 nil #'daemon-ctl--kill-daemon target)
+    ;; clear the input so finishing the minibuffer attaches nothing
+    (delete-minibuffer-contents)
+    (exit-minibuffer)))
 
-(defvar daemon-ctl-map
-  (let ((map (make-sparse-keymap)))
-    (define-key map "n" #'daemon-ctl-new-daemon)
-    (define-key map "k" #'daemon-ctl-kill-daemon)
-    map)
-  "Keymap for `daemon-ctl' embark actions.")
+(defun daemon-ctl--selected-candidate ()
+  "Return the daemon currently selected in the completion UI, or nil.
 
-(defun daemon-ctl-kill-daemon (target)
-  "Kill the emacs daemon of candidate TARGET (embark action).
+Portable across completion UIs: the base completion machinery has
+no notion of a highlighted candidate, so the selection is the
+minibuffer input itself.  If the input is empty, a UI that does
+track a highlighted candidate (e.g. vertico) is consulted when
+available; otherwise the first matching daemon is used, with a
+message saying so."
+  (let ((input (minibuffer-contents-no-properties)))
+    (cond
+     ;; input names a daemon exactly -- works in every UI
+     ((assoc input daemon-ctl--alist)
+      (message "daemon-ctl: selection by input: %s" input)
+      input)
+     ;; UI tracks a highlighted candidate and it is one of ours
+     ((and (boundp 'vertico--index) (integerp vertico--index)
+           (fboundp 'vertico--candidate))
+      (let ((cand (condition-case nil (vertico--candidate) (error nil))))
+        (message "daemon-ctl: ui-selected candidate: %S" cand)
+        (and cand (assoc cand daemon-ctl--alist) cand)))
+     ;; no selection info: first candidate matching the input
+     (t
+      (let ((cand (car (mapcar #'car
+                               (seq-filter (lambda (e)
+                                             (string-prefix-p input (car e)))
+                                           daemon-ctl--alist)))))
+        (message "daemon-ctl: no explicit selection; falling back to %S (type the name to pick another)" cand)
+        cand)))))
+
+
+
+(defun daemon-ctl--kill-daemon (target)
+  "Kill the emacs daemon of candidate TARGET.
 
 TARGET is the display string of a `daemon-ctl' candidate; the
 corresponding daemon is told to kill itself.  Asks for
-confirmation locally first, then refreshes the candidate list."
+confirmation first."
   (interactive "sDaemon to kill: ")
+  (message "daemon-ctl: kill-daemon target=%S alist=%S" target daemon-ctl--alist)
   (let ((socket (or (cdr (assoc target daemon-ctl--alist))
                     (user-error "No such emacs daemon: %s" target))))
     (when (yes-or-no-p (format "Kill emacs daemon %s? " (file-name-nondirectory socket)))
+      (message "daemon-ctl: confirmed, sending quit to socket=%s" socket)
       (start-process "daemon-ctl-kill" "*daemon-ctl*"
                      daemon-ctl-emacsclient
                      "-s" socket "-e" "(save-buffers-kill-emacs)")
-      (run-at-time 0 nil #'daemon-ctl))))
-
-(with-eval-after-load 'embark
-  (add-to-list 'embark-keymap-alist
-               (cons daemon-ctl-category 'daemon-ctl-map)))
+      (message "daemon-ctl: asked daemon %s to quit"
+               (file-name-nondirectory socket)))))
 
 (provide 'daemon-ctl)
 ;;; daemon-ctl.el ends here
