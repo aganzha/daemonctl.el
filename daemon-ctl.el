@@ -367,13 +367,16 @@ to start one."
                 (minibuffer-with-setup-hook
                     (lambda ()
                       (message "daemon-ctl: binding n/k in minibuffer")
+                      ;; `minibuffer-local-map' is the common ancestor:
+                      ;; vertico-map (and mct, icomplete, ...) inherit
+                      ;; from it, as does the default completion map.
+                      ;; Binding here works in every completion UI.
                       (define-key minibuffer-local-map "n" #'daemon-ctl-new-daemon)
                       (define-key minibuffer-local-map "k" #'daemon-ctl--kill-from-minibuffer)
-                      ;; vertico (and friends) use their own keymap, not
-                      ;; minibuffer-local-map, so bind there too.
-                      (when (boundp 'vertico-map)
-                        (define-key vertico-map "n" #'daemon-ctl-new-daemon)
-                        (define-key vertico-map "k" #'daemon-ctl--kill-from-minibuffer)))
+                      ;; in the *Completions* buffer: k kills the candidate
+                      ;; under point (see its docstring).  Harmless in other
+                      ;; completions' buffers: falls back to asking.
+                      (define-key completion-list-mode-map "k" #'daemon-ctl--kill-from-completions))
                   (completing-read
                    daemon-ctl-prompt
                    (daemon-ctl--completion-table (mapcar #'car daemons))
@@ -384,51 +387,73 @@ to start one."
         (daemon-ctl--attach (cdr entry))))))
 
 (defun daemon-ctl--kill-from-minibuffer ()
-  "Kill the daemon whose candidate is currently selected.
-Intended to be bound inside the `daemon-ctl' minibuffer."
+  "Kill the daemon selected by the minibuffer input.
+If the input is not an unambiguous daemon name, exit the
+completion minibuffer and ask explicitly which daemon to kill."
   (interactive)
   (let ((target (daemon-ctl--selected-candidate)))
     (message "daemon-ctl: k pressed, selected candidate=%S" target)
-    (unless target
-      (user-error "daemon-ctl: no candidate selected"))
     ;; schedule BEFORE exiting: `exit-minibuffer' throws, so any
     ;; code after it in this command would never run.
-    (run-at-time 0 nil #'daemon-ctl--kill-daemon target)
+    (if target
+        (run-at-time 0 nil #'daemon-ctl--kill-daemon target)
+      ;; empty or ambiguous input: no target, nothing to kill
+      (message "daemon-ctl: no unambiguous daemon selected -- not killing anything"))
     ;; clear the input so finishing the minibuffer attaches nothing
     (delete-minibuffer-contents)
     (exit-minibuffer)))
 
 (defun daemon-ctl--selected-candidate ()
-  "Return the daemon currently selected in the completion UI, or nil.
+  "Return the daemon selected by the minibuffer input, or nil.
 
-Portable across completion UIs: the base completion machinery has
-no notion of a highlighted candidate, so the selection is the
-minibuffer input itself.  If the input is empty, a UI that does
-track a highlighted candidate (e.g. vertico) is consulted when
-available; otherwise the first matching daemon is used, with a
-message saying so."
-  (let ((input (minibuffer-contents-no-properties)))
+The base completion machinery exposes exactly one selection: the
+minibuffer input.  If the input names a daemon, that one is used;
+if it's a unique prefix, that daemon; if it is empty or
+ambiguous, nil -- the caller must ask, never guess."
+  (let* ((input (minibuffer-contents-no-properties))
+         (exact (assoc input daemon-ctl--alist)))
     (cond
-     ;; input names a daemon exactly -- works in every UI
-     ((assoc input daemon-ctl--alist)
+     (exact
       (message "daemon-ctl: selection by input: %s" input)
       input)
-     ;; UI tracks a highlighted candidate and it is one of ours
-     ((and (boundp 'vertico--index) (integerp vertico--index)
-           (fboundp 'vertico--candidate))
-      (let ((cand (condition-case nil (vertico--candidate) (error nil))))
-        (message "daemon-ctl: ui-selected candidate: %S" cand)
-        (and cand (assoc cand daemon-ctl--alist) cand)))
-     ;; no selection info: first candidate matching the input
+     ((string-empty-p input)
+      (message "daemon-ctl: empty input -- no selection")
+      nil)
      (t
-      (let ((cand (car (mapcar #'car
-                               (seq-filter (lambda (e)
-                                             (string-prefix-p input (car e)))
-                                           daemon-ctl--alist)))))
-        (message "daemon-ctl: no explicit selection; falling back to %S (type the name to pick another)" cand)
-        cand)))))
+      (pcase-let* ((matches (mapcar #'car
+                                    (seq-filter (lambda (e)
+                                                  (string-prefix-p input (car e)))
+                                                daemon-ctl--alist)))
+                   (`(,single) matches))
+        (cond
+         (single
+          (message "daemon-ctl: unique prefix %S -> %s" input single)
+          single)
+         (matches
+          (message "daemon-ctl: ambiguous prefix %S matches %S -- no selection"
+                   input (car matches))
+          nil)
+         (t
+          (message "daemon-ctl: input %S matches nothing" input)
+          nil)))))))
 
 
+
+(defun daemon-ctl--kill-from-completions ()
+  "Kill the daemon candidate under point in the *Completions* buffer.
+Bound in `completion-list-mode-map': candidates are propertized
+with `daemon-ctl--socket', so the target is read straight from
+the text property under point.  If point is not on a daemon-ctl
+candidate, nothing is killed."
+  (interactive)
+  (let* ((cand (or (get-text-property (point) 'daemon-ctl--socket)
+                   ;; base completion also propertizes candidates:
+                   (get-text-property (point) 'completion--string)))
+         (name (and cand (file-name-nondirectory cand))))
+    (message "daemon-ctl: k in completions buffer, candidate=%S" name)
+    (if (and name (assoc name daemon-ctl--alist))
+        (daemon-ctl--kill-daemon name)
+      (message "daemon-ctl: point is not on a daemon-ctl candidate -- not killing anything"))))
 
 (defun daemon-ctl--kill-daemon (target)
   "Kill the emacs daemon of candidate TARGET.
