@@ -124,6 +124,82 @@ side, when `emacsclient -c' connects."
       (add-to-list 'default-frame-alist
                    (cons 'alpha-background daemonctl-frame-alpha-background)))))
 
+(defcustom daemonctl-desktop-dir
+  (expand-file-name "daemonctl" user-emacs-directory)
+  "Directory holding per-daemon desktop files.
+Created on demand.  Each daemon stores its state in
+\"desktop-<socket-name>.el\" inside this directory."
+  :type 'directory
+  :group 'daemonctl)
+
+(defcustom daemonctl-desktop-restore-on-start t
+  "When non-nil, a daemon automatically restores its desktop file at start."
+  :type 'boolean
+  :group 'daemonctl)
+
+(defcustom daemonctl-desktop-autosave nil
+  "Seconds between periodic desktop saves in a daemon, or nil.
+When nil, the desktop file is saved only when the daemon is
+killed.  Autosave saves buffer state only, without window
+layouts; the kill-time save includes frames."
+  :type '(choice (const :tag "Save only on kill" nil)
+                 (integer :tag "Seconds between saves"))
+  :group 'daemonctl)
+
+(defvar daemonctl--desktop-timer nil
+  "Autosave timer of this daemon, or nil.")
+
+(defun daemonctl--desktop-name ()
+  "Return the daemon name used for the desktop file."
+  (or (bound-and-true-p server-name) "server"))
+
+(defun daemonctl--desktop-file ()
+  "Return the desktop file path of this daemon."
+  (expand-file-name
+   (format "desktop-%s.el" (daemonctl--desktop-name))
+   daemonctl-desktop-dir))
+
+(defun daemonctl--desktop-save (frames)
+  "Save this daemon's desktop file.  FRAMES means include window layouts."
+  (when (daemonp)
+    (make-directory daemonctl-desktop-dir t)
+    ;; desktop-restore-frames and desktop-base-file-name are global
+    ;; special variables: they CANNOT be `let'-bound in a
+    ;; lexical-binding file ("Defining as dynamic an already lexical
+    ;; var"); bind them with `set' instead.
+    (set 'desktop-restore-frames frames)
+    (set 'desktop-base-file-name
+         (file-name-nondirectory (daemonctl--desktop-file)))
+    (desktop-save daemonctl-desktop-dir)))
+
+(defun daemonctl--desktop-autosave ()
+  "Periodic desktop save: buffers only, no frames."
+  (daemonctl--desktop-save nil))
+
+(defun daemonctl--desktop-setup ()
+  "Install desktop saving/restoring for this daemon."
+  (remove-hook 'after-init-hook #'daemonctl--desktop-setup)
+  (when (daemonp)
+    (when daemonctl-desktop-restore-on-start
+      (let ((file (daemonctl--desktop-file)))
+        (when (file-exists-p file)
+          ;; Special vars again: bind with `set'.
+          (set 'desktop-restore-frames nil)
+          (set 'desktop-base-file-name (file-name-nondirectory file))
+          (desktop-read daemonctl-desktop-dir))))
+    (add-hook 'kill-emacs-hook #'daemonctl--desktop-save-on-kill)
+    (when daemonctl-desktop-autosave
+      (setq daemonctl--desktop-timer
+            (run-with-timer daemonctl-desktop-autosave
+                            daemonctl-desktop-autosave
+                            #'daemonctl--desktop-autosave)))))
+
+(defun daemonctl--desktop-save-on-kill ()
+  "Final desktop save on kill, including window layouts."
+  (daemonctl--desktop-save t))
+
+(add-hook 'after-init-hook #'daemonctl--desktop-setup)
+
 (daemonctl--apply-frame-params)
 
 (defun daemonctl--socket-indicator ()
@@ -471,7 +547,7 @@ confirmation first."
       (message "daemonctl: confirmed, sending quit to socket=%s" socket)
       (start-process "daemonctl-kill" "*daemonctl*"
                      daemonctl-emacsclient
-                     "-s" socket "-e" "(save-buffers-kill-emacs)")
+                     "-s" socket "-e" "(progn (setq confirm-kill-processes nil) (save-some-buffers t) (kill-emacs))")
       (message "daemonctl: asked daemon %s to quit"
                (file-name-nondirectory socket)))))
 
