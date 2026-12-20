@@ -128,6 +128,42 @@ side, when `emacsclient -c' connects."
 
 (daemon-ctl--apply-frame-params)
 
+(defun daemon-ctl--socket-indicator ()
+  "Mode-line element showing this instance's server socket, or \"\"."
+  (if (daemonp)
+      (propertize
+       (format "[%s] " (or (bound-and-true-p server-name) "unknown"))
+       'face '(:foreground "red")
+       'help-echo "emacsclient server socket")
+    ""))
+
+(defcustom daemon-ctl-mode-line-indicator t
+  "Whether to show the server socket name in the mode line."
+  :type 'boolean
+  :group 'daemon-ctl)
+
+(defun daemon-ctl--update-mode-line ()
+  "Put the socket indicator at the end of the global mode line."
+  (setq-default mode-line-misc-info
+                (delete '(:eval (daemon-ctl--socket-indicator))
+                        (default-value 'mode-line-misc-info)))
+  (when daemon-ctl-mode-line-indicator
+    (add-to-list 'mode-line-misc-info
+                 '(:eval (daemon-ctl--socket-indicator))
+                 'append))
+  (dolist (f (frame-list))
+    (force-mode-line-update t)))
+
+(defun daemon-ctl--enable-mode-line ()
+  "Install the mode-line hook once the server may be running."
+  (remove-hook 'after-init-hook #'daemon-ctl--enable-mode-line)
+  (if (daemonp)
+      (add-hook 'server-after-make-frame-hook
+                #'daemon-ctl--update-mode-line)
+    (daemon-ctl--update-mode-line)))
+
+(add-hook 'after-init-hook #'daemon-ctl--enable-mode-line)
+
 (defvar daemon-ctl--alist nil
   "Alist of (display-string . socket-path).")
 
