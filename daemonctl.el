@@ -176,17 +176,32 @@ layouts; the kill-time save includes frames."
   "Periodic desktop save: buffers only, no frames."
   (daemonctl--desktop-save nil))
 
+(defun daemonctl--desktop-restore ()
+  "Restore this daemon's desktop file, once.
+Deferred to the first client frame: at `after-init-hook' time
+`server-name' is not yet final (same gotcha as the mode-line
+indicator), so the per-daemon file name would be wrong."
+  (remove-hook 'server-after-make-frame-hook #'daemonctl--desktop-restore)
+  (let ((file (daemonctl--desktop-file)))
+    (when (file-exists-p file)
+      ;; Special vars: bind with `set' (no lexical `let').
+      ;; NOTE: `desktop-read' searches `desktop-path' for
+      ;; `desktop-base-file-name'.  Point `desktop-path' at our dir
+      ;; and call it without arguments.  Load even if locked: the
+      ;; lock is our own daemon's corpse.
+      (set 'desktop-restore-frames nil)
+      (set 'desktop-base-file-name (file-name-nondirectory file))
+      (set 'desktop-path (list daemonctl-desktop-dir))
+      (set 'desktop-load-locked-desktop t)
+      (desktop-read))))
+
 (defun daemonctl--desktop-setup ()
   "Install desktop saving/restoring for this daemon."
   (remove-hook 'after-init-hook #'daemonctl--desktop-setup)
   (when (daemonp)
+    (add-hook 'server-after-make-frame-hook #'daemonctl--desktop-restore)
     (when daemonctl-desktop-restore-on-start
-      (let ((file (daemonctl--desktop-file)))
-        (when (file-exists-p file)
-          ;; Special vars again: bind with `set'.
-          (set 'desktop-restore-frames nil)
-          (set 'desktop-base-file-name (file-name-nondirectory file))
-          (desktop-read daemonctl-desktop-dir))))
+      (add-hook 'after-init-hook #'daemonctl--desktop-restore))
     (add-hook 'kill-emacs-hook #'daemonctl--desktop-save-on-kill)
     (when daemonctl-desktop-autosave
       (setq daemonctl--desktop-timer
