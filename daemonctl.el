@@ -600,31 +600,46 @@ nil -- the caller must ask, never guess."
           (daemonctl--candidate-at-point))))))))
 
 (defun daemonctl--candidate-at-point ()
-  "Return the daemon highlighted in the *Completions* buffer, or nil.
+  "Return the highlighted completion candidate, or nil.
 
-With `minibuffer-visible-completions' (the Emacs 30 default), the
-arrow keys move point in the *Completions* buffer: the highlight
-is point there.  Read the candidate text at that point and verify
-it against `daemonctl--alist'; a candidate that no longer exists
-(or no visible completions at all) yields nil -- never guess."
-  (let* ((window (get-buffer-window "*Completions*" t))
-         (cand
-          (when window
-            (with-current-buffer "*Completions*"
-              (buffer-substring-no-properties
-               (line-beginning-position)
-               (line-end-position))))))
-    (cond
-     ((not window)
-      (message "daemonctl: no *Completions* buffer displayed")
-      nil)
-     ((and cand (not (string-empty-p cand))
-           (assoc cand daemonctl--alist))
-      (message "daemonctl: highlighted candidate: %s" cand)
-      cand)
-     (t
-      (message "daemonctl: point is not on a daemon candidate")
-      nil))))
+Stock Emacs 30 (`minibuffer-visible-completions'): the highlight
+is point in the *Completions* buffer.  Vertico, if present: its
+internal function `vertico--candidate' (probed via `fboundp', no
+require -- absent vertico simply skips this branch).  Neither:
+nil -- never guess."
+  (cond
+   ;; vertico: `vertico--candidate' is a FUNCTION returning the
+   ;; highlighted candidate (probed via `fboundp', no require --
+   ;; absent vertico simply skips this branch).
+   ((and (fboundp 'vertico--candidate)
+         (minibufferp))
+    (let ((cand (ignore-errors (vertico--candidate))))
+      (if (assoc cand daemonctl--alist)
+          (progn
+            (message "daemonctl: vertico highlighted candidate: %s" cand)
+            cand)
+        (message "daemonctl: vertico candidate %S is not a daemon" cand)
+        nil)))
+   ;; stock UI: highlight == point in the *Completions* buffer.
+   (t
+    (let* ((window (get-buffer-window "*Completions*" t))
+           (cand
+            (when window
+              (with-current-buffer "*Completions*"
+                (buffer-substring-no-properties
+                 (line-beginning-position)
+                 (line-end-position))))))
+      (cond
+       ((not window)
+        (message "daemonctl: no *Completions* buffer displayed")
+        nil)
+       ((and cand (not (string-empty-p cand))
+             (assoc cand daemonctl--alist))
+        (message "daemonctl: highlighted candidate: %s" cand)
+        cand)
+       (t
+        (message "daemonctl: point is not on a daemon candidate")
+        nil))))))
 
 (defun daemonctl--kill-from-completions ()
   "Kill the daemon candidate under point in the *Completions* buffer.
