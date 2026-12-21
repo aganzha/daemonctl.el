@@ -6,7 +6,7 @@ Single-file Emacs package (`daemonctl.el`, ~590 lines, `lexical-binding: t`, req
 
 - **A daemon IS its socket name.** Daemons are discovered via `ps aux` (any `emacs --daemon=NAME` / `--daemon` process), then mapped onto real unix sockets found in the socket dir (`daemonctl--socket-dir`: `daemonctl-socket-dir` or `$XDG_RUNTIME_DIR/emacs` or `$TMPDIR/emacs$UID`). Socket validity is checked by `daemonctl--socket-p` (`file-socket-p`, with a fallback reading the mode string's leading `s`). There is no rename: name == socket filename.
 - **`daemonctl--alist`** is the session cache: alist of `(display-string . socket-path)`. Display strings are propertized with `daemonctl--socket` = full socket path (set in `daemonctl--daemons`). Refreshed at every `daemonctl` invocation.
-- **External processes** do all real work: `emacs --daemon=NAME` to create, `emacsclient -s SOCKET -e "(progn (setq confirm-kill-processes nil) (save-some-buffers t) (kill-emacs))"` to kill, `emacsclient -n -c -s SOCKET` to attach.
+- **External processes** do all real work: `emacs --daemon=NAME` to create, `emacsclient -s SOCKET -e daemonctl-kill-expression` to kill, `emacsclient -n -c -s SOCKET` to attach.
 
 ## Entry point: `daemonctl` (interactive, bound `C-c a` via user's use-package)
 
@@ -29,7 +29,18 @@ Single-file Emacs package (`daemonctl.el`, ~590 lines, `lexical-binding: t`, req
 
 `M-k` → `daemonctl--selected-candidate` (exact match, then unique prefix; empty/ambiguous → nil + message, aborts) → schedule `daemonctl--kill-daemon` → exits minibuffer with cleared input → timer runs `daemonctl--kill-daemon` (yes-or-no-p confirm → `emacsclient -e ...` → message).
 
-**The kill expression is critical** (see "Headless prompts" below): NOT `save-buffers-kill-emacs`, but `(progn (setq confirm-kill-processes nil) (save-some-buffers t) (kill-emacs))`.
+**The kill expression is critical** (see "Headless prompts" below): NOT `save-buffers-kill-emacs`, and NOT `save-some-buffers` either — it lives in `daemonctl-kill-expression`:
+
+```elisp
+(progn
+  (setq confirm-kill-processes nil)
+  (dolist (buf (buffer-list))
+    (with-current-buffer buf
+      (when (and buffer-file-name (buffer-modified-p))
+        (ignore-errors
+          (write-region (point-min) (point-max) buffer-file-name nil 'silent)))))
+  (kill-emacs))
+```
 
 Removed on purpose: the "Kill which emacs daemon:" second `completing-read` prompt (user hates redundant questions) and the `completion-list-mode-map` binding (was for stock-UI Completions buffer; dead under vertico and pollutes a shared map).
 
@@ -59,7 +70,20 @@ Each daemon saves/loads its own desktop file: `daemonctl-desktop-dir` (default `
 
 ## Headless prompts = deadlock (general principle)
 
-In a daemon, ANY `y-or-n-p`/`yes-or-no-p` fired from code reached via `emacsclient -e` hangs forever with no frame to answer in (symptom: emacsclient process stuck in `ps aux`, daemon never dies). This killed `save-buffers-kill-emacs` (process prompts + save prompts). Audit every remote-eval expression for prompt-freedom.
+In a daemon, ANY `y-or-n-p`/`yes-or-no-p` fired from code reached via `emacsclient -e` hangs forever with no frame to answer in (symptom: emacsclient process stuck in `ps aux`, daemon never dies), **and every later `emacsclient` call hangs as well** — the single main loop is parked in `read-from-minibuffer`, so there is no way back in short of `kill -9 PID`. This killed `save-buffers-kill-emacs` (process prompts + save prompts), and it also silently poisons `save-some-buffers`:
+
+**`save-some-buffers` is NOT prompt-free, even with ARG non-nil.** ARG only suppresses the per-buffer "save this buffer?" question; the save itself can still ask:
+
+- "FILE has changed since visited or saved.  Save anyway?" — `basic-save-buffer` when the file changed on disk;
+- "Buffer X does not end in newline.  Add one?" — `require-final-newline` = `ask` (or any non-nil, non-`visit` value);
+- "File X is write-protected; try to save anyway?", "Directory X does not exist; create?" — `basic-save-buffer-2`;
+- "File `X' exists; overwrite?" — buffers with no visited file.
+
+Measured in a fresh `emacs -Q --daemon=NAME` (Emacs 30.2): clean buffer → returns; buffer whose file was touched externally → hangs; `save-buffer` in a non-file buffer → hangs ("File to save in:"). So: `save-some-buffers t` must never be sent over `emacsclient -e`. Save with `write-region` instead (never asks), then call `kill-emacs` (low-level primitive, runs no query hooks: no `kill-emacs-query-functions`, no `confirm-kill-emacs`). That is exactly `daemonctl-kill-expression`.
+
+Note that killing the daemon does NOT make the client return cleanly: `emacsclient -e '(kill-emacs)'` dies with the process, so the output is empty. The caller must not wait for a reply — `start-process` (fire-and-forget) is correct.
+
+Audit every remote-eval expression for prompt-freedom; when in doubt, run it in a throwaway `emacs -Q --daemon` first and wrap the call in `timeout`.
 
 ## Mode-line indicator
 

@@ -548,6 +548,27 @@ candidate, nothing is killed."
         (daemonctl--kill-daemon name)
       (message "daemonctl: point is not on a daemonctl candidate -- not killing anything"))))
 
+(defconst daemonctl-kill-expression
+  (concat "(progn"
+          " (setq confirm-kill-processes nil)"
+          " (dolist (buf (buffer-list))"
+          "   (with-current-buffer buf"
+          "     (when (and buffer-file-name (buffer-modified-p))"
+          "       (ignore-errors"
+          "         (write-region (point-min) (point-max) buffer-file-name nil 'silent)))))"
+          " (kill-emacs))")
+  "Prompt-free expression sent to a daemon to make it save and quit.
+
+`save-some-buffers' with a non-nil ARG is NOT prompt-free inside a
+frameless daemon: it still asks `file changed since visited, save
+anyway?', `buffer does not end in newline, add one?', `directory
+does not exist, create?' and similar questions.  A daemon has no
+frame to ask in, so any such question blocks the whole main loop
+forever -- `emacsclient' cannot connect and the process must be
+killed externally.  Hence buffers are written with `write-region',
+which never asks, and `kill-emacs' (the low-level primitive, no
+query hooks) is used instead of `save-buffers-kill-emacs'.")
+
 (defun daemonctl--kill-daemon (target)
   "Kill the emacs daemon of candidate TARGET.
 
@@ -562,7 +583,7 @@ confirmation first."
       (message "daemonctl: confirmed, sending quit to socket=%s" socket)
       (start-process "daemonctl-kill" "*daemonctl*"
                      daemonctl-emacsclient
-                     "-s" socket "-e" "(progn (setq confirm-kill-processes nil) (save-some-buffers t) (kill-emacs))")
+                     "-s" socket "-e" daemonctl-kill-expression)
       (message "daemonctl: asked daemon %s to quit"
                (file-name-nondirectory socket)))))
 
