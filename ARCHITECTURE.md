@@ -48,6 +48,16 @@ Removed on purpose: the "Kill which emacs daemon:" second `completing-read` prom
 
 `M-c` → `daemonctl-new-daemon` → if `(minibufferp)`: schedule `daemonctl--new-daemon-at-top`, clear input, exit → timer prompts "New emacs daemon name: ", validates (`[A-Za-z0-9_.-]+`, non-empty, not existing), strips `DISPLAY`/`WAYLAND_DISPLAY`/`GDK_BACKEND`/`XDG_SESSION_TYPE`/`QT_QPA_PLATFORM` from `process-environment` (a pgtk daemon inheriting DISPLAY connects GTK and dies when its first client frame fails), starts `emacs --daemon=NAME`, waits for the socket (`daemonctl--wait-for-daemon`, 15s).
 
+## Attach flow and the "pure-GTK under X Window System" warning
+
+`daemonctl--attach` starts `emacsclient -n -c -s SOCKET` in the background (`call-process-shell-command`, fire-and-forget) with `process-environment` bound to `daemonctl--client-environment`.
+
+**Why the environment matters (RHEL 9.4 / Wayland, Emacs built `--with-pgtk`):** an emacsclient launched from a GTK frame (a key binding, `M-x`) inherits *GTK's* environment, not the session's. GDK is already running on X11 (XWayland), so `gdk_get_display_arg_name` reports the X11 display and `WAYLAND_DISPLAY` is absent (verified via `/proc/PID/environ` of the frame's process: `DISPLAY=:0`, no `WAYLAND_DISPLAY`). The client therefore sends `-display :0 -window-system`; the daemon's `server-create-window-system-frame` → `make-frame-on-display` → `x-create-frame` creates the frame through GDK's **X11** backend, which pops up "You are trying to run Emacs configured with the \"pure-GTK\" interface under the X Window System..." (a GTK message dialog from `x_create_frame`) and degrades selection/keyboard handling. The frame does appear and works, which is why this is easy to misdiagnose as cosmetic.
+
+Fix: `daemonctl--wayland-display` (`WAYLAND_DISPLAY`, falling back to a `wayland-[0-9]+` socket in `XDG_RUNTIME_DIR`) is exported to the client when the inherited environment lacks it; the client then sends `-display wayland-0` and the frame is created natively. `daemonctl-client-env` (alist, nil VALUE unsets) adds further overrides — e.g. `GDK_BACKEND=wayland` — as an escape hatch. `daemonctl--env-set` does the list surgery on `process-environment`.
+
+Note: this cannot be filtered inside Emacs (the dialog comes from GTK at frame creation), and it is not visible to the daemon's own `daemonp`/`pgtk-initialized` state — the trigger is purely the `-display` argument the client sends.
+
 ## Mode-line indicator
 
 ## Desktop persistence (per-daemon session state)

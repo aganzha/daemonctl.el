@@ -368,11 +368,67 @@ a client of."
            socket))
    (daemonctl--list-socket-paths)))
 
+(defcustom daemonctl-client-env nil
+  "Extra environment for the emacsclient started by `daemonctl--attach'.
+Alist of (NAME . VALUE); a nil VALUE removes NAME from the
+client's environment.  Applied after the automatic Wayland fixup."
+  :type '(alist :key-type string
+                :value-type (choice string (const :tag "Unset" nil)))
+  :group 'daemonctl)
+
+(defun daemonctl--env-set (name value env)
+  "Return ENV (a `process-environment' list) with NAME=VALUE prepended.
+A nil VALUE removes NAME from ENV."
+  (let ((env (seq-remove
+              (lambda (var)
+                (and (stringp var)
+                     (string-match-p
+                      (concat "\\`" (regexp-quote name) "=") var)))
+              env)))
+    (if value (cons (concat name "=" value) env) env)))
+
+(defun daemonctl--wayland-display ()
+  "Return this session's Wayland display name, or nil.
+Taken from the environment, falling back to a wayland-[0-9]+
+socket in XDG_RUNTIME_DIR."
+  (or (let ((from-env (getenv "WAYLAND_DISPLAY")))
+        (and from-env (not (string-empty-p from-env)) from-env))
+      (let ((dir (getenv "XDG_RUNTIME_DIR")))
+        (car (seq-filter
+              (lambda (f) (string-match-p "\\`wayland-[0-9]+\\'" f))
+              (and dir (file-directory-p dir) (directory-files dir)))))))
+
+(defun daemonctl--client-environment ()
+  "Return `process-environment' for the emacsclient of `daemonctl--attach'.
+
+An emacsclient started from a GTK frame (a key binding, `M-x')
+inherits GTK's own environment, which on a Wayland session has no
+WAYLAND_DISPLAY: GDK is already running on X11 (XWayland) and
+`gdk_get_display_arg_name' reports that X11 display.  The client
+then sends \"-display <X display> -window-system\" and the pgtk
+daemon creates the frame through GDK's X11 backend: Emacs pops up
+its \"pure-GTK under X Window System\" warning window and
+selection/keyboard handling degrades -- the frame itself works,
+which makes this easy to miss.  With WAYLAND_DISPLAY set the
+client reports the Wayland display and the frame is native."
+  (let ((env process-environment)
+        (wayland (daemonctl--wayland-display)))
+    (when (and wayland (not (getenv "WAYLAND_DISPLAY")))
+      (setq env (daemonctl--env-set "WAYLAND_DISPLAY" wayland env)))
+    (dolist (cell daemonctl-client-env)
+      (setq env (daemonctl--env-set (car cell) (cdr cell) env)))
+    env))
+
 (defun daemonctl--attach (socket)
-  "Start an external emacsclient for the daemon listening on SOCKET."
-  (call-process-shell-command
-   (format "emacsclient -n -c -s %s &" (shell-quote-argument socket))
-   nil 0))
+  "Start an external emacsclient for the daemon listening on SOCKET.
+Runs with `daemonctl--client-environment', so the frame it asks
+the daemon for is created on the session's real (Wayland) display."
+  (let ((process-environment (daemonctl--client-environment)))
+    (call-process-shell-command
+     (format "%s -n -c -s %s &"
+             (shell-quote-argument daemonctl-emacsclient)
+             (shell-quote-argument socket))
+     nil 0)))
 
 
 (defun daemonctl--completion-table (cands)
