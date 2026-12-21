@@ -565,10 +565,13 @@ completion minibuffer and ask explicitly which daemon to kill."
 (defun daemonctl--selected-candidate ()
   "Return the daemon selected by the minibuffer input, or nil.
 
-The base completion machinery exposes exactly one selection: the
-minibuffer input.  If the input names a daemon, that one is used;
-if it's a unique prefix, that daemon; if it is empty or
-ambiguous, nil -- the caller must ask, never guess."
+The completion machinery exposes one selection: the minibuffer
+input; if the input names a daemon, that one is used; if it's a
+unique prefix, that daemon.  If the input is empty or matches
+nothing, fall back to the candidate highlighted in the
+*Completions* buffer (moved there by the arrow keys under
+`minibuffer-visible-completions').  If nothing is unambiguous,
+nil -- the caller must ask, never guess."
   (let* ((input (minibuffer-contents-no-properties))
          (exact (assoc input daemonctl--alist)))
     (cond
@@ -576,8 +579,8 @@ ambiguous, nil -- the caller must ask, never guess."
       (message "daemonctl: selection by input: %s" input)
       input)
      ((string-empty-p input)
-      (message "daemonctl: empty input -- no selection")
-      nil)
+      (message "daemonctl: empty input -- checking highlighted candidate")
+      (daemonctl--candidate-at-point))
      (t
       (pcase-let* ((matches (mapcar #'car
                                     (seq-filter (lambda (e)
@@ -593,10 +596,35 @@ ambiguous, nil -- the caller must ask, never guess."
                    input (car matches))
           nil)
          (t
-          (message "daemonctl: input %S matches nothing" input)
-          nil)))))))
+          (message "daemonctl: input %S matches nothing -- checking highlighted candidate" input)
+          (daemonctl--candidate-at-point))))))))
 
+(defun daemonctl--candidate-at-point ()
+  "Return the daemon highlighted in the *Completions* buffer, or nil.
 
+With `minibuffer-visible-completions' (the Emacs 30 default), the
+arrow keys move point in the *Completions* buffer: the highlight
+is point there.  Read the candidate text at that point and verify
+it against `daemonctl--alist'; a candidate that no longer exists
+(or no visible completions at all) yields nil -- never guess."
+  (let* ((window (get-buffer-window "*Completions*" t))
+         (cand
+          (when window
+            (with-current-buffer "*Completions*"
+              (buffer-substring-no-properties
+               (line-beginning-position)
+               (line-end-position))))))
+    (cond
+     ((not window)
+      (message "daemonctl: no *Completions* buffer displayed")
+      nil)
+     ((and cand (not (string-empty-p cand))
+           (assoc cand daemonctl--alist))
+      (message "daemonctl: highlighted candidate: %s" cand)
+      cand)
+     (t
+      (message "daemonctl: point is not on a daemon candidate")
+      nil))))
 
 (defun daemonctl--kill-from-completions ()
   "Kill the daemon candidate under point in the *Completions* buffer.
