@@ -27,21 +27,15 @@
 
 ;;; Commentary:
 ;; Provides `daemonctl', which lists running emacs daemons (their
-;; server sockets, discovered via `ps aux') in the
-(defun daemonctl--list-sockets ()
-  "Return a list of socket paths of all running emacs daemons.
-May be empty when no daemon is running."
-  (let ((dir (daemonctl--socket-dir)))
-    (when (file-directory-p dir)
-      (seq-filter
-       #'file-socket-p
-       (directory-files dir t)))))
-;; and `daemonctl-kill-daemon', an embark action which tells the
-;; selected daemon to kill itself.  There is no rename action: a
-;; daemon name IS its socket name and cannot be renamed.
+;; server sockets, discovered via `ps aux') and `daemonctl-kill-daemon',
+;; which tells the selected daemon to kill itself.  There is no rename
+;; action: a daemon name IS its socket name and cannot be renamed.
 ;;
 
 ;;; Code:
+
+(require 'seq)
+(require 'cl-lib)
 
 (defgroup daemonctl nil
   "Control emacs daemons from Emacs."
@@ -163,6 +157,7 @@ layouts; the kill-time save includes frames."
   "Save this daemon's desktop file.  FRAMES means include window layouts."
   (when (daemonp)
     (make-directory daemonctl-desktop-dir t)
+    (require 'desktop)
     ;; desktop-restore-frames and desktop-base-file-name are global
     ;; special variables: they CANNOT be `let'-bound in a
     ;; lexical-binding file ("Defining as dynamic an already lexical
@@ -170,7 +165,22 @@ layouts; the kill-time save includes frames."
     (set 'desktop-restore-frames frames)
     (set 'desktop-base-file-name
          (file-name-nondirectory (daemonctl--desktop-file)))
-    (desktop-save daemonctl-desktop-dir)))
+    ;; `desktop-save' asks "Desktop file is more recent than the one
+    ;; loaded.  Save anyway?" whenever the file on disk differs from
+    ;; the one THIS session loaded.  A daemon killed before its first
+    ;; client frame never ran `daemonctl--desktop-restore', so
+    ;; `desktop-file-modtime' is nil while the file exists -- the
+    ;; question is then asked EVERY time and, having no frame, it
+    ;; deadlocks the daemon (kill-emacs never runs).  Our file name is
+    ;; per-daemon (name == socket), so there is no real conflict:
+    ;; adopt the on-disk state as ours and answer any other prompt
+    ;; with "yes" ("Error while saving the desktop.  Ignore?").
+    (set 'desktop-file-modtime
+         (file-attribute-modification-time
+          (file-attributes (daemonctl--desktop-file))))
+    (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+              ((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+      (desktop-save daemonctl-desktop-dir))))
 
 (defun daemonctl--desktop-autosave ()
   "Periodic desktop save: buffers only, no frames."
