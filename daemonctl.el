@@ -499,18 +499,72 @@ by two spaces, aligned in columns across all candidates."
   "Form sent to a daemon: first 80 chars of the current line of its
 most recently used file buffer.")
 
+(defconst daemonctl--current-line-query-string
+  "(progn (let ((buf (or (seq-find #'buffer-file-name (buffer-list)) (current-buffer)))) (with-current-buffer buf (buffer-substring-no-properties (line-beginning-position) (min (line-end-position) (+ (line-beginning-position) 80))))))"
+  "String form of `daemonctl--current-line-query' for `emacsclient -e'.
+The daemon's own `current-buffer' stays *scratch* (frame-local
+display state), hence the MRU-file-buffer lookup.")
+
+(defvar daemonctl--line-cache (make-hash-table :test 'equal)
+  "Socket path -> last known current-line string.
+Filled asynchronously by `daemonctl--query-lines-async'; read by
+`daemonctl--column-current-line', so candidate building NEVER
+blocks on a daemon round-trip.")
+
+(defvar daemonctl--line-procs (make-hash-table :test 'equal)
+  "Socket path -> live `emacsclient -e' query process, or nil.
+At most one in-flight query per socket.")
+
+(defun daemonctl--socket-of-proc (proc)
+  "Return the socket path whose query process is PROC, or nil.
+`daemonctl--line-procs' is a hash table, so `rassoc' is useless
+here (rassoc is list-only) -- scan instead."
+  (let ((found nil))
+    (maphash (lambda (socket p)
+               (when (eq p proc)
+                 (setq found socket)))
+             daemonctl--line-procs)
+    found))
+
+(defun daemonctl--query-lines-async ()
+  "Fire one non-blocking current-line query per known daemon socket.
+Results land in `daemonctl--line-cache' via the process sentinel,
+which also redraws the open completion UI.  Replaces the old
+synchronous `server-eval-at'-per-refresh design: C-g cannot
+interrupt a timer callback (quit is deferred until it returns), so
+a blocked `server-eval-at' inside the timer left the minibuffer
+unkillable for seconds.  With async queries the minibuffer never
+waits on a daemon and C-g / ESC ESC ESC always work instantly."
+  (dolist (socket (daemonctl--list-socket-paths))
+    (let ((live (gethash socket daemonctl--line-procs)))
+      (unless (and live (process-live-p live))
+        (let* ((buf (generate-new-buffer " *daemonctl-line*"))
+               (proc (start-process "daemonctl-line" buf
+                                    daemonctl-emacsclient
+                                    "-s" socket "-e"
+                                    daemonctl--current-line-query-string)))
+          (puthash socket proc daemonctl--line-procs)
+          (set-process-sentinel
+           proc
+           (lambda (proc _event)
+             (let* ((socket (daemonctl--socket-of-proc proc))
+                    (text (and (buffer-live-p (process-buffer proc))
+                               (with-current-buffer (process-buffer proc)
+                                 (string-trim (buffer-string))))))
+               (when socket
+                 (remhash socket daemonctl--line-procs)
+                 (puthash socket (or text "") daemonctl--line-cache))
+               (when (buffer-live-p (process-buffer proc))
+                 (kill-buffer (process-buffer proc)))
+               ;; fresh answer arrived -> redraw the open list
+               (when (minibufferp)
+                 (daemonctl--live-refresh))))))))))
+
 (defun daemonctl--column-current-line (socket)
-  "First 80 chars of the current buffer's current line on daemon SOCKET.
-Queried with `server-eval-at'; an unreachable daemon yields \"\".
-NOTE: `server-eval-at' has no timeout -- a wedged (but alive)
-daemon would block the completion list.  Sockets listed here are
-verified live, so in practice only a hung daemon can cause this."
-  (require 'server)
-  (let ((result (ignore-errors
-                  (string-trim
-                   (server-eval-at socket daemonctl--current-line-query)))))
-    (message "🧣 daemonctl: column query on %s -> %S" socket result)
-    (or result "")))
+  "Cached current line of daemon SOCKET's MRU file buffer.
+Updated asynchronously by `daemonctl--query-lines-async'; reads
+only the cache, never blocks.  Unknown socket yields \"\"."
+  (or (gethash socket daemonctl--line-cache) ""))
 
 (defun daemonctl--column-widths (sockets)
   "Return per-column max widths for SOCKETS' `daemonctl-candidate-columns'."
@@ -718,11 +772,18 @@ and dies when its first client frame fails."
       (daemonctl--attach (expand-file-name name (daemonctl--socket-dir))))))
 
 (defun daemonctl--live-refresh ()
-  "Re-query daemon state and redraw the open completion UI.
-Runs on `daemonctl--live-timer' while the `daemonctl' minibuffer
-is open; a no-op (and self-disabling) once the minibuffer is gone."
+  "Refresh the daemon list from the line cache and redraw the UI.
+Runs on `daemonctl--live-timer' (and from async-query sentinels)
+while the `daemonctl' minibuffer is open; a no-op (and
+self-disabling) once the minibuffer is gone.  NEVER talks to
+daemons directly -- all daemon round-trips happen in
+`daemonctl--query-lines-async' processes, so this is instant and
+C-g always works."
   (if (not (minibufferp))
       (daemonctl--stop-live-refresh)
+    (daemonctl--query-lines-async)
+    ;; redraw with whatever the cache currently holds; sentinels
+    ;; re-call us when fresh answers arrive
     (setq daemonctl--alist (daemonctl--daemons)
           daemonctl--live-cands (mapcar #'car daemonctl--alist))
     (cond
