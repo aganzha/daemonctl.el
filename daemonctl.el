@@ -514,24 +514,49 @@ by two spaces, aligned in columns across all candidates."
 
 (defconst daemonctl--current-line-query
   '(progn
-     ;; the daemon's own `current-buffer' is NOT what a client frame
-     ;; showed (frame-local, dies with the frame) -- ask for the MRU
-     ;; file buffer from the global `buffer-list' instead; selecting a
-     ;; buffer in a client frame moves it to the front of that list.
-     (let ((buf (or (seq-find #'buffer-file-name (buffer-list))
-                    (current-buffer))))
+     ;; v3: the DISPLAYED buffer of the newest CLIENT frame.  The
+     ;; daemon's own `current-buffer' is NOT what a client frame showed
+     ;; (frame-local, dies with the frame), and the v2 MRU file-buffer
+     ;; heuristic went stale whenever the user edited in a window whose
+     ;; buffer was not at the front of `buffer-list', or sat in a
+     ;; non-file buffer (magit/dired/shell) -- then some OTHER file
+     ;; buffer's line was shown and user edits never appeared.
+     ;; GOTCHA: a daemon ALWAYS has a hidden initial frame (it survives
+     ;; forever and shows *scratch*), so a bare (car (last
+     ;; (frame-list))) returns "" after the last client disconnects --
+     ;; filter to frames with a `client' parameter (made by
+     ;; emacsclient), take the newest of those, and reject hidden
+     ;; " "-prefixed buffers; fall back to the MRU file buffer when the
+     ;; daemon is frameless (between clients).
+     (let* ((client-frames
+             (seq-filter (lambda (f) (frame-parameter f 'client))
+                         (frame-list)))
+            (frame (car (last client-frames)))
+            (frame-buf (and frame
+                            (window-buffer (frame-selected-window frame))))
+            (buf (if (and frame-buf
+                          (not (string-prefix-p " " (buffer-name frame-buf))))
+                     frame-buf
+                   (or (seq-find
+                        (lambda (b)
+                          (and (buffer-file-name b)
+                               (not (string-prefix-p " " (buffer-name b)))))
+                        (buffer-list))
+                       (current-buffer)))))
        (with-current-buffer buf
          (buffer-substring-no-properties
           (line-beginning-position)
           (min (line-end-position) (+ (line-beginning-position) 80))))))
-  "Form sent to a daemon: first 80 chars of the current line of its
-most recently used file buffer.")
+  "Form sent to a daemon: first 80 chars of the current line of the
+buffer displayed in its newest client frame.")
 
 (defconst daemonctl--current-line-query-string
-  "(progn (let ((buf (or (seq-find #'buffer-file-name (buffer-list)) (current-buffer)))) (with-current-buffer buf (buffer-substring-no-properties (line-beginning-position) (min (line-end-position) (+ (line-beginning-position) 80))))))"
+  "(progn (let* ((client-frames (seq-filter (lambda (f) (frame-parameter f 'client)) (frame-list))) (frame (car (last client-frames))) (frame-buf (and frame (window-buffer (frame-selected-window frame)))) (buf (if (and frame-buf (not (string-prefix-p \" \" (buffer-name frame-buf)))) frame-buf (or (seq-find (lambda (b) (and (buffer-file-name b) (not (string-prefix-p \" \" (buffer-name b))))) (buffer-list)) (current-buffer))))) (with-current-buffer buf (buffer-substring-no-properties (line-beginning-position) (min (line-end-position) (+ (line-beginning-position) 80))))))"
   "String form of `daemonctl--current-line-query' for `emacsclient -e'.
-The daemon's own `current-buffer' stays *scratch* (frame-local
-display state), hence the MRU-file-buffer lookup.")
+v3: the daemon's own `current-buffer' stays *scratch*
+(frame-local state) and the v2 MRU-file-buffer heuristic went
+stale, hence the displayed-buffer-of-newest-frame lookup.
+MUST stay in sync with `daemonctl--current-line-query'.")
 
 (defvar daemonctl--line-cache (make-hash-table :test 'equal)
   "Socket path -> last known current-line string.
@@ -606,20 +631,46 @@ waits on a daemon and C-g / ESC ESC ESC always work instantly."
                ;; instant-failing queries, is an infinite hot loop).
                ;; The live-refresh TIMER re-queries every tick; the
                ;; sentinel only publishes the answer and redraws.
-               (when (minibufferp)
+               ;; GOTCHA: `minibufferp' tests the CURRENT buffer, which
+               ;; in a sentinel is never the minibuffer -- use
+               ;; `active-minibuffer-window' to detect the open prompt.
+               (when (active-minibuffer-window)
                  (daemonctl--redraw))))))))))
 
 (defun daemonctl--redraw ()
   "Rebuild the candidate list from the line cache and redraw the UI.
-No daemon I/O here -- safe to call from process sentinels."
+No daemon I/O here -- safe to call from process sentinels.  The
+UI update runs with the minibuffer current: `vertico--exhibit'
+(and completion machinery generally) acts on the current buffer,
+and from a sentinel/timer the current buffer is arbitrary."
   (setq daemonctl--alist (daemonctl--daemons)
         daemonctl--live-cands (mapcar #'car daemonctl--alist))
-  (cond
-   ((fboundp 'vertico--exhibit)
-    (ignore-errors (vertico--exhibit)))
-   ((get-buffer-window "*Completions*" t)
-    ;; stock UI: re-render the *Completions* buffer in place
-    (ignore-errors (minibuffer-completion-help)))))
+  (when-let ((mb (active-minibuffer-window)))
+    (with-current-buffer (window-buffer mb)
+      (cond
+       ((fboundp 'vertico--exhibit)
+        ;; GOTCHA: vertico CACHES the candidate list.  `vertico--exhibit'
+        ;; re-renders, but only RE-QUERIES the completion table when the
+        ;; minibuffer INPUT changed; with a frozen input the display
+        ;; keeps the stale candidates forever -- the cache gets fresh
+        ;; answers but the list never repaints (this is exactly the
+        ;; "first open stale, second open correct" bug: the next
+        ;; `daemonctl' call rebuilds from the now-fresh cache).
+        ;; Reset `vertico--input' to force a full recompute, then
+        ;; restore the highlighted candidate if it still exists.
+        (ignore-errors
+          (let ((selected (and (fboundp 'vertico--candidate)
+                               (ignore-errors (vertico--candidate)))))
+            (setq vertico--input nil)
+            (vertico--exhibit)
+            (when (and selected (boundp 'vertico--candidates))
+              (let ((pos (seq-position vertico--candidates selected)))
+                (when pos
+                  (setq vertico--index pos)
+                  (vertico--exhibit)))))))
+       ((get-buffer-window "*Completions*" t)
+        ;; stock UI: re-render the *Completions* buffer in place
+        (ignore-errors (minibuffer-completion-help)))))))
 
 (defun daemonctl--column-current-line (socket)
   "Cached current line of daemon SOCKET's MRU file buffer.
@@ -843,7 +894,11 @@ here -> query-lines-async -> spawn -> fast answer -> sentinel ...
 nests synchronously and blows \"Lisp nesting exceeds
 max-lisp-eval-depth\".  Sentinels call the I/O-free
 `daemonctl--redraw' instead; this timer is what re-queries."
-  (if (not (minibufferp))
+  ;; GOTCHA: `minibufferp' (the old test) looks at the CURRENT
+  ;; buffer, which in a TIMER callback is never the minibuffer --
+  ;; the timer kept self-cancelling on its first tick and live
+  ;; refresh silently died 1s after the prompt opened.
+  (if (not (active-minibuffer-window))
       (daemonctl--stop-live-refresh)
     (daemonctl--query-lines-async)
     ;; redraw with whatever the cache currently holds
