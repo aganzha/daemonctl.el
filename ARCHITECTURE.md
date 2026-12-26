@@ -1,6 +1,6 @@
 # daemonctl.el — Architecture
 
-Single-file Emacs package (`daemonctl.el`, ~890 lines, `lexical-binding: t`, requires Emacs 30.2) that lets a user discover, connect to, create and kill running Emacs daemons, and persists/restores each daemon's session state (desktop.el). Located at `~/daemonctl/`. No dependencies on third-party packages (vertico is NOT a dependency — the package works with any completion UI).
+Single-file Emacs package (`daemonctl.el`, ~1030 lines, `lexical-binding: t`, requires Emacs 30.2) that lets a user discover, connect to, create and kill running Emacs daemons, and persists/restores each daemon's session state (desktop.el). Located at `~/daemonctl/`. No dependencies on third-party packages (vertico is NOT a dependency — the package works with any completion UI).
 
 ## Core concepts
 
@@ -18,7 +18,7 @@ Single-file Emacs package (`daemonctl.el`, ~890 lines, `lexical-binding: t`, req
    `minibuffer-local-map` is used (not `minibuffer-local-completion-map`) because `vertico-map` is a **copy** of the base maps made at vertico load time — later changes to the parents never reach vertico; `minibuffer-local-map` bindings DO work under vertico. Unmodified letters are NOT bound: they must remain usable as filter input.
 4. On RET / successful selection, attaches via `daemonctl--attach` (socket from the `daemonctl--socket` text property of the chosen display string).
 
-**Candidate columns.** `daemonctl-candidate-columns` is a list of functions (socket-path → string). `daemonctl--column-widths` measures each column's max width across candidates; `daemonctl--format-daemon-candidate` appends the values space-separated, padded with `truncate-string-to-width` so columns line up. Default column: `daemonctl--column-current-line` — first 80 chars of the current line of the daemon's **MRU file buffer** via `server-eval-at` (`daemonctl--current-line-query`). It deliberately does NOT read the daemon's `current-buffer`: that stays `*scratch*` forever (see "Reconnect UX" below) — instead it takes the first file buffer of the daemon's global `buffer-list`, which selecting a buffer in a client frame moves to the front. `server-eval-at` has NO timeout: a wedged-but-alive daemon would block the completion list (live-verified sockets make this unlikely); failures yield `""` via `ignore-errors`. Adding a column function later = append to the defcustom list.
+**Candidate columns.** `daemonctl-candidate-columns` is a list of functions (socket-path → string). `daemonctl--column-widths` measures each column's max width across candidates; `daemonctl--format-daemon-candidate` appends the values space-separated, padded with `truncate-string-to-width` so columns line up. Default column: `daemonctl--column-current-line` — first 80 chars of the current line of the daemon's **displayed buffer** (see "Live line column" below for why it is NOT the MRU file buffer and NOT `current-buffer`). Adding a column function later = append to the defcustom list.
 
 **CRITICAL Emacs gotchas learned here (do not regress):**
 
@@ -49,6 +49,28 @@ Removed on purpose: the "Kill which emacs daemon:" second `completing-read` prom
 ## New-daemon flow
 
 `M-c` → `daemonctl-new-daemon` → if `(minibufferp)`: schedule `daemonctl--new-daemon-at-top`, clear input, exit → timer prompts "New emacs daemon name: ", validates (`[A-Za-z0-9_.-]+`, non-empty, not existing), strips `DISPLAY`/`WAYLAND_DISPLAY`/`GDK_BACKEND`/`XDG_SESSION_TYPE`/`QT_QPA_PLATFORM` from `process-environment` (a pgtk daemon inheriting DISPLAY connects GTK and dies when its first client frame fails), starts `emacs --daemon=NAME`, waits for the socket (`daemonctl--wait-for-daemon`, 15s — returns t/nil now) and, ON SUCCESS, **attaches immediately** (`daemonctl--attach`) — no second completion round: create → type name → frame appears.
+
+## Live line column + live-refreshing minibuffer
+
+The default candidate column shows, per daemon, "what the user is looking at" — first 80 chars of the current line. Design history, three iterations, each fixing the previous one's flaw:
+
+1. **v1 — daemon's `current-buffer`**: WRONG, always `*scratch*` (frame-local display state, see "Reconnect UX"). The column silently read scratch's empty line.
+2. **v2 — MRU file buffer** (`seq-find #'buffer-file-name (buffer-list)`): better, but stale in two ways — a user sitting in a dired/magit/terminal buffer (no `buffer-file-name`) shows some OTHER file buffer's line, and editing another window's buffer without switching doesn't move MRU order.
+3. **v3 (current) — displayed buffer of the MRU frame**: `(window-buffer (frame-selected-window (car (last (frame-list)))))` — `frame-list` is creation-ordered, so `last` = newest client frame; fallback to the MRU file buffer when frameless. This is exact, including non-file buffers.
+
+**Queries are ASYNCHRONOUS, not `server-eval-at`.** `server-eval-at` is synchronous with NO timeout; worse, calling it from a timer callback made the minibuffer UNKILLABLE: quit signals (C-g, ESC ESC ESC) are deferred until a timer callback returns, so a blocked `server-eval-at` per daemon meant seconds of stuck minibuffer. Current design (`daemonctl--query-lines-async`):
+
+- Per tick (and per answer), spawn one `emacsclient -s SOCK -e '<query>'` per socket via `start-process` — returns immediately, minibuffer never waits on a daemon, C-g always instant.
+- One in-flight query per socket (`daemonctl--line-procs` hash table, checked with `process-live-p`) — slow daemon = 1 pending query, never a pile-up.
+- Process sentinel: `string-trim` the output buffer → `daemonctl--line-cache` (socket → line, hash table) → kill the process buffer → redraw the open UI → **if the answer CHANGED, immediately fire another query** (back-to-back polling only while the daemon actually moves; idle daemons fall back to the tick). Changed-detection compares against the pre-update cache value.
+- `daemonctl--column-current-line` reads ONLY the cache — candidate building never blocks, unknown socket = `""`.
+- Sentinel gotcha: `daemonctl--line-procs` is a hash table, so `rassoc` (list-only) errors "Wrong type argument: listp" — resolve socket→proc with a `maphash` scan (`daemonctl--socket-of-proc`). Costed a round-trip.
+
+**Live refresh of the open minibuffer** (`daemonctl-live-refresh`, seconds or nil=off): timer started in the minibuffer setup hook, cancelled on `minibuffer-exit-hook` — no polling outside the prompt. `daemonctl--completion-table` serves `(or daemonctl--live-cands cands)` so the table re-consults the freshest list; redraw = `vertico--exhibit` (vertico) or `minibuffer-completion-help` (stock *Completions*). Selection stays consistent across display-string changes: the socket travels in the `daemonctl--socket` text property, resolved at accept time, not matched by string. Spawn rate: N daemons per tick (3 execs/sec at interval 1 and 3 daemons) — measured harmless; timers + sentinels mean updates arrive sub-second.
+
+**`daemonctl-desktop-autosave` is NOT involved in line freshness** — it only snapshots the desktop FILE to disk; the column is livequeried.
+
+**Known staleness class (v2 era, resolved by v3):** "sometimes one daemon's line is delayed" — was the query running before a buffer switch landed (tick skew) or the MRU-file-buffer heuristic diverging from what's displayed. If staleness reappears with v3, check that ALL watcher instances run the current code (see Debugging: stale-copy trap).
 
 ## Attach flow and the "pure-GTK under X Window System" warning
 
@@ -114,7 +136,9 @@ Shows the current daemon's socket name in red at the END of the global mode line
 
 ## Debugging
 
-Extensive `(message "daemonctl: ...")` traces throughout: socket dir, dir candidates, daemon names from the process table, column queries (`daemonctl: column query on ... -> ...` — shows each `server-eval-at` result, nil means the eval failed, `""` means empty line), candidate widths, "binding" confirmation at minibuffer setup, selection resolution (exact/prefix/empty), kill target and alist, new-daemon name. Debug via `*Messages*` (in a daemon: `emacsclient -s SOCK -e '(with-current-buffer "*Messages*" (substring (buffer-string) -200))'` — this is how desktop restore failures were diagnosed). NOTE: user tests by starting fresh `emacs --daemon=NAME` + `emacsclient`; **never byte-compile the file** — a stale `daemonctl.elc` next to the source once shadowed the .el and caused a long "it doesn't work" detour. Also: remote diagnosis via `emacsclient -s SOCK -e '(expr)'` with `condition-case` wrapping is the primary debugging tool for daemon-state questions (hook membership, variables, forced saves).
+Extensive `(message "daemonctl: ...")` traces throughout: socket dir, dir candidates, daemon names from the process table, candidate widths, "binding" confirmation at minibuffer setup, selection resolution (exact/prefix/empty), kill target and alist, new-daemon name. Debug via `*Messages*` (in a daemon: `emacsclient -s SOCK -e '(with-current-buffer "*Messages*" (substring (buffer-string) -200))'` — this is how desktop restore failures were diagnosed). NOTE: user tests by starting fresh `emacs --daemon=NAME` + `emacsclient`; **never byte-compile the file** — a stale `daemonctl.elc` next to the source once shadowed the .el and caused a long "it doesn't work" detour. Also: remote diagnosis via `emacsclient -s SOCK -e '(expr)'` with `condition-case` wrapping is the primary debugging tool for daemon-state questions (hook membership, variables, forced saves).
+
+**The stale-copy trap (hit TWICE, cost hours each time):** user's init loads daemonctl from TWO sources — `use-package :vc (:url ...github...)` (straight's checkout of the last GitHub push) AND `:load-path "~/daemonctl/"` (the working copy). `use-package` prepends the :vc dir, so fresh daemons load the STALE GitHub snapshot while the file on disk is current. Symptoms are confusing precisely because versions mix: old trace messages ("ps line matched daemon", "socket probes") alongside new behavior. `load-prefer-newer t` does NOT help — it only resolves .el vs .elc in the SAME directory; it cannot reorder `load-path` and never re-loads a running Emacs. Diagnosis: `(locate-library "daemonctl")` + `(symbol-file 'daemonctl--list-socket-paths)` — if it prints a straight/elpa path instead of `~/daemonctl/daemonctl.el`, that's it. Fix: keep ONE source (drop `:vc` for local dev, or push and drop `:load-path`), delete the stale checkout, restart daemons. Tell-tale of current code: no "ps line matched" in logs, and `daemonctl-line` processes flashing in `ps` while the prompt is open.
 
 ## History / removed features (context)
 
@@ -122,3 +146,6 @@ Extensive `(message "daemonctl: ...")` traces throughout: socket dir, dir candid
 - `daemonctl-category` defcustom still exists and is used for the completion table metadata (marginalia annotation); no embark dispatch anymore.
 - `ps aux` scraping in `daemonctl--list-socket-paths` — replaced by `list-system-processes`/`process-attributes` + socket-dir glob (see Core concepts); the old regexp counted `ps` output columns (`\\(?:\\S-+\\s-+\\){10}`), which breaks on other `ps` formats.
 - emacs without built-in daemon enumeration: confirmed there is NO list-daemons API in server.el or elsewhere — `server-socket-dir`/`server-auth-dir` (locations), `server-name`/`server-process` (this instance only), `server-eval-at` (talk to a known socket, no discovery), `server-running-p` (unreliable file heuristic), `daemonp` (am I a daemon) — that's the whole surface; hence the socket-dir glob design above.
+- Synchronous `server-eval-at` in the live-refresh timer — replaced by async `emacsclient -e` processes (see "Live line column"): timer callbacks defer quit signals, so the old design made the minibuffer unkillable for seconds.
+- Word-match over whole `args` for emacs/emacsclient classification — replaced by argv[0]-only check: a daemon NAMED "emacsclient" (`emacs --daemon=emacsclient`) word-matches `\\<emacsclient\\>` in its own name token and was wrongly excluded from the list (user actually ran such a daemon).
+- Windows support: NOT implemented; would need `server-auth-dir` dispatch in `daemonctl--socket-dir`, TCP-file (not unix-socket) verification in `daemonctl--socket-p`, and skipping the process-args filter (unreliable `process-attributes` on w32). The glob-first architecture survives conceptually; realistic ceiling is "one daemon, discovered via auth-dir contents".

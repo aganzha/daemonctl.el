@@ -408,6 +408,31 @@ the mode string of `file-attributes' (sockets start with `s')."
 Mirrors the charset accepted by server.el for socket file names."
   "[[:alnum:]_.-]+")
 
+(defun daemonctl--socket-live-p (file)
+  "Return non-nil if the server socket FILE is actually listening.
+A socket FILE left over from a crashed daemon (a \"stale\" socket)
+still passes `daemonctl--socket-p' -- the file exists and is of
+socket type -- but nothing ACCEPTS connections on it.  connect()
+to a stale unix socket fails immediately (ECONNREFUSED); a live
+server accepts instantly.  This is a local, kernel-level probe:
+no subprocess, no eval, microseconds, and unlike the process-table
+narrowing (`daemonctl--daemon-names') it works even on platforms
+where `list-system-processes' does not expose command-line args.
+A successful probe connection is closed right away."
+  (and (daemonctl--socket-p file)
+       (condition-case nil
+           (let ((proc (make-network-process
+                        :name "daemonctl-probe"
+                        :buffer nil
+                        :family 'local
+                        :service file
+                        :no-query t)))
+             ;; connect succeeded: a live server is listening
+             (delete-process proc)
+             t)
+         (error nil))))
+
+
 (defun daemonctl--daemon-names ()
   "Return daemon socket names seen in the process table.
 Uses built-in `list-system-processes'/`process-attributes' instead
@@ -448,11 +473,14 @@ May be empty when no daemon is running.
 The socket directory (`daemonctl--socket-dir', derived from
 `server-socket-dir'/`server-auth-dir') is globbed for plausible
 socket names as the source of truth; every entry is verified with
-`daemonctl--socket-p', which drops stale sockets.  When the
-process table is readable (`list-system-processes'), the glob is
-narrowed to names for which a running `emacs --daemon' process
-was seen, so leftover sockets from crashed daemons are excluded;
-on platforms without process args the glob is used as-is."
+`daemonctl--socket-live-p', which drops stale sockets (socket
+files left behind by crashed daemons: the file is of socket type,
+but nothing listens on it) by CONNECTING to each candidate -- the
+only liveness test that cannot lie.  When the process table is
+readable (`list-system-processes'), the glob is further narrowed
+to names for which a running `emacs --daemon' process was seen;
+on platforms without process args the (live-verified) glob is
+used as-is."
   (let* ((dir (daemonctl--socket-dir))
          (candidates
           (and (file-directory-p dir)
@@ -460,7 +488,7 @@ on platforms without process args the glob is used as-is."
                 (lambda (f)
                   (and (string-match-p
                         (concat "\\`" (daemonctl--socket-name-regexp) "\\'") f)
-                       (daemonctl--socket-p (expand-file-name f dir))))
+                       (daemonctl--socket-live-p (expand-file-name f dir))))
                 (directory-files dir))))
          (daemons (daemonctl--daemon-names))
          (names (if daemons
@@ -541,6 +569,13 @@ waits on a daemon and C-g / ESC ESC ESC always work instantly."
         (let* ((buf (generate-new-buffer " *daemonctl-line*"))
                (proc (start-process "daemonctl-line" buf
                                     daemonctl-emacsclient
+                                    ;; -a false: NEVER fall back to spawning an
+                                    ;; alternate editor.  On a stale socket (left
+                                    ;; over from a crashed daemon) a plain
+                                    ;; `emacsclient -s' tries to start a new Emacs
+                                    ;; and blocks forever -- the sentinel never
+                                    ;; fires and the whole prompt hangs.
+                                    "-a" "false"
                                     "-s" socket "-e"
                                     daemonctl--current-line-query-string)))
           (puthash socket proc daemonctl--line-procs)
@@ -553,12 +588,38 @@ waits on a daemon and C-g / ESC ESC ESC always work instantly."
                                  (string-trim (buffer-string))))))
                (when socket
                  (remhash socket daemonctl--line-procs)
-                 (puthash socket (or text "") daemonctl--line-cache))
+                 ;; cache the answer only when the query actually
+                 ;; SUCCEEDED: on failure (stale socket) the output
+                 ;; buffer holds an emacsclient error message, and the
+                 ;; exit status is non-zero -- drop any cached line
+                 ;; instead of poisoning the column with it.
+                 (if (and (zerop (process-exit-status proc)) text)
+                     (puthash socket text daemonctl--line-cache)
+                   (remhash socket daemonctl--line-cache)))
                (when (buffer-live-p (process-buffer proc))
                  (kill-buffer (process-buffer proc)))
-               ;; fresh answer arrived -> redraw the open list
+               ;; fresh answer arrived -> redraw the open list.  DO
+               ;; NOT re-fire a query from the sentinel: sentinel ->
+               ;; live-refresh -> query-lines-async -> spawn -> fast
+               ;; answer -> sentinel ... nests synchronously and blows
+               ;; "Lisp nesting exceeds max-lisp-eval-depth" (and, for
+               ;; instant-failing queries, is an infinite hot loop).
+               ;; The live-refresh TIMER re-queries every tick; the
+               ;; sentinel only publishes the answer and redraws.
                (when (minibufferp)
-                 (daemonctl--live-refresh))))))))))
+                 (daemonctl--redraw))))))))))
+
+(defun daemonctl--redraw ()
+  "Rebuild the candidate list from the line cache and redraw the UI.
+No daemon I/O here -- safe to call from process sentinels."
+  (setq daemonctl--alist (daemonctl--daemons)
+        daemonctl--live-cands (mapcar #'car daemonctl--alist))
+  (cond
+   ((fboundp 'vertico--exhibit)
+    (ignore-errors (vertico--exhibit)))
+   ((get-buffer-window "*Completions*" t)
+    ;; stock UI: re-render the *Completions* buffer in place
+    (ignore-errors (minibuffer-completion-help)))))
 
 (defun daemonctl--column-current-line (socket)
   "Cached current line of daemon SOCKET's MRU file buffer.
@@ -772,26 +833,21 @@ and dies when its first client frame fails."
       (daemonctl--attach (expand-file-name name (daemonctl--socket-dir))))))
 
 (defun daemonctl--live-refresh ()
-  "Refresh the daemon list from the line cache and redraw the UI.
-Runs on `daemonctl--live-timer' (and from async-query sentinels)
-while the `daemonctl' minibuffer is open; a no-op (and
-self-disabling) once the minibuffer is gone.  NEVER talks to
-daemons directly -- all daemon round-trips happen in
-`daemonctl--query-lines-async' processes, so this is instant and
-C-g always works."
+  "Re-query the daemons and redraw the open completion UI.
+Runs on `daemonctl--live-timer' while the `daemonctl' minibuffer
+is open; a no-op (and self-disabling) once the minibuffer is gone.
+All daemon round-trips happen in `daemonctl--query-lines-async'
+processes -- spawning is non-blocking and C-g always works.
+NOTE: process sentinels must NOT call this function: sentinel ->
+here -> query-lines-async -> spawn -> fast answer -> sentinel ...
+nests synchronously and blows \"Lisp nesting exceeds
+max-lisp-eval-depth\".  Sentinels call the I/O-free
+`daemonctl--redraw' instead; this timer is what re-queries."
   (if (not (minibufferp))
       (daemonctl--stop-live-refresh)
     (daemonctl--query-lines-async)
-    ;; redraw with whatever the cache currently holds; sentinels
-    ;; re-call us when fresh answers arrive
-    (setq daemonctl--alist (daemonctl--daemons)
-          daemonctl--live-cands (mapcar #'car daemonctl--alist))
-    (cond
-     ((and (fboundp 'vertico--exhibit) (minibufferp))
-      (ignore-errors (vertico--exhibit)))
-     ((get-buffer-window "*Completions*" t)
-      ;; stock UI: re-render the *Completions* buffer in place
-      (ignore-errors (minibuffer-completion-help))))))
+    ;; redraw with whatever the cache currently holds
+    (daemonctl--redraw)))
 
 (defun daemonctl--start-live-refresh ()
   "Start `daemonctl--live-timer' if `daemonctl-live-refresh' is set."
@@ -1006,6 +1062,9 @@ confirmation first."
       (message "daemonctl: confirmed, sending quit to socket=%s" socket)
       (start-process "daemonctl-kill" "*daemonctl*"
                      daemonctl-emacsclient
+                     ;; -a false: don't fall back to spawning an editor
+                     ;; if the socket is stale/dead.
+                     "-a" "false"
                      "-s" socket "-e" daemonctl-kill-expression)
       (message "daemonctl: asked daemon %s to quit"
                (file-name-nondirectory socket)))))
