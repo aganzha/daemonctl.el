@@ -305,53 +305,61 @@ the mode string of `file-attributes' (sockets start with `s')."
              (boundp 'server-name))
     (expand-file-name server-name (daemonctl--socket-dir))))
 
+(defun daemonctl--socket-name-regexp ()
+  "Regexp matching valid `server-name' values.
+Mirrors the charset accepted by server.el for socket file names."
+  "[[:alnum:]_.-]+")
+
+(defun daemonctl--daemon-names ()
+  "Return daemon socket names seen in the process table.
+Uses built-in `list-system-processes'/`process-attributes' instead
+of shelling out to `ps'.  Any `emacs' process (but not
+`emacsclient') running with a --daemon argument counts; the plain
+`--daemon' form maps to the default name `server'.  May be empty
+when the platform does not expose process arguments (then socket
+discovery falls back to the socket directory alone)."
+  (let ((names nil))
+    (dolist (pid (list-system-processes))
+      (let ((args (alist-get 'args (process-attributes pid))))
+        (when (and args
+                   (string-match-p "\\<emacs\\>" args)
+                   (not (string-match-p "\\<emacsclient\\>" args))
+                   (string-match
+                    (concat "--daemon\\(?:=\\|\\s-+\\)\\("
+                            (daemonctl--socket-name-regexp)
+                            "\\)\\|--daemon\\s-*\\'")
+                    args))
+          (push (or (match-string 1 args) "server") names))))
+    (delete-dups names)))
+
 (defun daemonctl--list-socket-paths ()
   "Return a list of socket paths of all running emacs daemons.
 May be empty when no daemon is running.
-Daemons are discovered via `ps aux' (any `emacs' process running
-with a --daemon argument, incl. the plain `--daemon' form whose
-socket name is `server'), then mapped onto sockets in the
-directory returned by `daemonctl--socket-dir'."
+
+The socket directory (`daemonctl--socket-dir', derived from
+`server-socket-dir'/`server-auth-dir') is globbed for plausible
+socket names as the source of truth; every entry is verified with
+`daemonctl--socket-p', which drops stale sockets.  When the
+process table is readable (`list-system-processes'), the glob is
+narrowed to names for which a running `emacs --daemon' process
+was seen, so leftover sockets from crashed daemons are excluded;
+on platforms without process args the glob is used as-is."
   (let* ((dir (daemonctl--socket-dir))
-         (names nil)
-         (ps-lines nil)
-         (matched nil))
-    (message "daemonctl: socket dir = %S" dir)
-    (with-temp-buffer
-      (insert (shell-command-to-string "ps aux"))
-      (goto-char (point-min))
-      (while (re-search-forward
-              "^\\(?:\\S-+\\s-+\\)\\{10\\}\\(.+\\)$" nil t)
-        (let ((args (match-string 1)))
-          (when (and (string-match-p "\\<emacs\\>" args)
-                     (not (string-match-p "\\<emacsclient\\>" args)))
-            (push args ps-lines)
-            (when (string-match "--daemon=\\s-*\\([[:alnum:]_.-]+\\)\\|--daemon\\s-\\+\\([[:alnum:]_.-]+\\)\\|--daemon\\s-*$"
-                                args)
-              (push (or (match-string 1 args)
-                        (match-string 2 args)
-                        "server")
-                    matched)
-              (message "daemonctl: ps line matched daemon: %S" args)))))
-      (message "daemonctl: emacs-looking ps lines:\n%s"
-               (mapconcat (lambda (l) (format "  %S" l)) (nreverse ps-lines) "\n"))
-      (message "daemonctl: daemon names from ps: %S" (reverse matched)))
-    (setq names (nreverse matched))
-    (let ((paths (mapcar (lambda (name)
-                           (expand-file-name name dir))
-                         names)))
-      (message "daemonctl: candidate socket paths: %S" paths)
-      (message "daemonctl: dir contents: %S"
-               (and (file-directory-p dir)
-                    (directory-files dir)))
-      (message "daemonctl: socket probes: %S"
-               (mapcar (lambda (p)
-                         (cons (file-name-nondirectory p)
-                               (daemonctl--socket-type p)))
-                       paths))
-      (let ((result (seq-filter #'daemonctl--socket-p paths)))
-        (message "daemonctl: found %d socket(s): %S" (length result) result)
-        result))))
+         (candidates
+          (and (file-directory-p dir)
+               (seq-filter
+                (lambda (f)
+                  (and (string-match-p
+                        (concat "\\`" (daemonctl--socket-name-regexp) "\\'") f)
+                       (daemonctl--socket-p (expand-file-name f dir))))
+                (directory-files dir))))
+         (daemons (daemonctl--daemon-names))
+         (names (if daemons
+                    (seq-filter (lambda (n) (member n daemons)) candidates)
+                  candidates)))
+    (message "daemonctl: socket dir = %S; dir candidates = %S; daemons from ps = %S"
+             dir candidates daemons)
+    (mapcar (lambda (name) (expand-file-name name dir)) names)))
 
 (defun daemonctl--list-sockets ()
   "Return a list of daemon socket names (no directory part)."
