@@ -131,11 +131,12 @@ Created on demand.  Each daemon stores its state in
   :type 'boolean
   :group 'daemonctl)
 
-(defcustom daemonctl-desktop-autosave nil
+(defcustom daemonctl-desktop-autosave 30
   "Seconds between periodic desktop saves in a daemon, or nil.
 When nil, the desktop file is saved only when the daemon is
 killed.  Autosave saves buffer state only, without window
-layouts; the kill-time save includes frames."
+layouts; the kill-time save includes frames.  The value must be
+an integer (seconds) or nil -- use nil, not t, to disable."
   :type '(choice (const :tag "Save only on kill" nil)
                  (integer :tag "Seconds between saves"))
   :group 'daemonctl)
@@ -213,7 +214,8 @@ indicator), so the per-daemon file name would be wrong."
     (when daemonctl-desktop-restore-on-start
       (add-hook 'after-init-hook #'daemonctl--desktop-restore))
     (add-hook 'kill-emacs-hook #'daemonctl--desktop-save-on-kill)
-    (when daemonctl-desktop-autosave
+    (when (and (numberp daemonctl-desktop-autosave)
+               (> daemonctl-desktop-autosave 0))
       (setq daemonctl--desktop-timer
             (run-with-timer daemonctl-desktop-autosave
                             daemonctl-desktop-autosave
