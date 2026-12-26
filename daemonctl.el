@@ -454,10 +454,11 @@ with completion category `daemonctl-category'."
     (while (and (< (float-time) deadline)
                 (not (daemonctl--socket-p socket)))
       (sit-for 0.25))
-    (if (daemonctl--socket-p socket)
-        (message "daemonctl: daemon %s is up" name)
-      (message "daemonctl: daemon %s did not come up in time (see *daemonctl*)"
-               name))))
+    (prog1 (daemonctl--socket-p socket)
+      (if (daemonctl--socket-p socket)
+          (message "daemonctl: daemon %s is up" name)
+        (message "daemonctl: daemon %s did not come up in time (see *daemonctl*)"
+                 name)))))
 
 (defun daemonctl-new-daemon ()
   "Prompt for a name and start a new emacs daemon.
@@ -507,7 +508,9 @@ and dies when its first client frame fails."
             process-environment)))
       (start-process "daemonctl-new" "*daemonctl*"
                      daemonctl-emacs (concat "--daemon=" name)))
-    (daemonctl--wait-for-daemon name)))
+    (when (daemonctl--wait-for-daemon name)
+      ;; daemon is up -- attach right away, no second completion round needed
+      (daemonctl--attach (expand-file-name name (daemonctl--socket-dir))))))
 
 ;;;###autoload
 (defun daemonctl ()
