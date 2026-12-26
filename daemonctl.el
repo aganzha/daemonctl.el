@@ -254,6 +254,75 @@ live file buffer from `buffer-list' (MRU order) and select it."
 
 (add-hook 'after-init-hook #'daemonctl--setup-frame-buffer)
 
+(defcustom daemonctl-restore-window-state t
+  "When non-nil, new client frames re-create the daemon's last window layout.
+The selected frame's window tree is snapshotted periodically (with
+`window-state-get', same mechanism as `winner-mode' uses) and reapplied
+to every new emacsclient frame with `window-state-put'."
+  :type 'boolean
+  :group 'daemonctl)
+
+(defvar daemonctl--window-state nil
+  "Snapshot of the daemon's last non-trivial window layout, or nil.
+Captured by `daemonctl--remember-window-state' from the timer/kill
+hooks; restored into new client frames by
+`daemonctl--restore-window-state'.")
+
+(defun daemonctl--remember-window-state ()
+  "Snapshot the current frame's window tree for later restore.
+Only frames showing at least one file buffer are remembered, and
+only layouts with more than one window -- a single-window layout
+is handled by `daemonctl--select-last-buffer' anyway."
+  (when (daemonp)
+    (let ((frame
+           ;; MRU frame that actually displays something real
+           (seq-find
+            (lambda (f)
+              (seq-some
+               (lambda (w) (buffer-file-name (window-buffer w)))
+               (window-list f)))
+            (frame-list))))
+      (when frame
+        (with-selected-frame frame
+          (when (> (length (window-list)) 1)
+            (setq daemonctl--window-state
+                  (window-state-get (frame-root-window)))))))))
+
+(defun daemonctl--restore-window-state ()
+  "Re-apply the snapshotted window layout to the new client frame.
+See `daemonctl-restore-window-state'."
+  (when (and daemonctl-restore-window-state daemonctl--window-state)
+    ;; without this, hidden buffers in the layout (dead buffers from
+    ;; an earlier restore) abort `window-state-put'
+    (set 'window-restore-keep-point t)
+    (ignore-errors
+      (window-state-put daemonctl--window-state))))
+
+(defun daemonctl--setup-window-state ()
+  "Install window-state remembering/restoring in this daemon."
+  (remove-hook 'after-init-hook #'daemonctl--setup-window-state)
+  (when (daemonp)
+    (add-hook 'server-after-make-frame-hook
+              #'daemonctl--restore-window-state)
+    (add-hook 'kill-emacs-hook #'daemonctl--remember-window-state)
+    (add-hook 'server-after-make-frame-hook
+              (lambda (&optional _frame)
+                ;; remember the layout of the frame being disconnected
+                (run-at-time 0 nil #'daemonctl--remember-window-state))))
+  ;; periodic snapshot (shares the desktop autosave interval; a layout
+  ;; change is picked up on the next save)
+  (when (and (daemonp) (numberp daemonctl-desktop-autosave)
+             (> daemonctl-desktop-autosave 0))
+    (setq daemonctl--window-state-timer
+          (run-with-timer daemonctl-desktop-autosave
+                          daemonctl-desktop-autosave
+                          #'daemonctl--remember-window-state))))
+
+(defvar daemonctl--window-state-timer nil
+  "Autosave timer for window-state snapshots, or nil.")
+
+(add-hook 'after-init-hook #'daemonctl--setup-window-state)
+
 (daemonctl--apply-frame-params)
 
 (defun daemonctl--socket-indicator ()
