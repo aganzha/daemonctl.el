@@ -509,7 +509,7 @@ verified live, so in practice only a hung daemon can cause this."
   (let ((result (ignore-errors
                   (string-trim
                    (server-eval-at socket daemonctl--current-line-query)))))
-    (message "daemonctl: column query on %s -> %S" socket result)
+    (message "🧣 daemonctl: column query on %s -> %S" socket result)
     (or result "")))
 
 (defun daemonctl--column-widths (sockets)
@@ -620,13 +620,37 @@ the daemon for is created on the session's real (Wayland) display."
      nil 0)))
 
 
+(defvar daemonctl--live-cands nil
+  "Current candidate display strings for the live-updating table.
+Refreshed periodically by `daemonctl--live-refresh' while the
+`daemonctl' minibuffer is open; nil = use the static list.")
+
+(defvar daemonctl--live-timer nil
+  "Timer driving `daemonctl--live-refresh', or nil.")
+
+(defcustom daemonctl-live-refresh 1
+  "Seconds between live refreshes of the `daemonctl' candidate list, or nil.
+When non-nil, a timer runs while the completion minibuffer is open,
+re-querying each daemon's current line (the
+`daemonctl--column-current-line' column) so the list shows what
+daemons are doing in real time.  Each refresh is synchronous
+(`server-eval-at'); keep the interval >= 1 to stay out of the way.
+Candidates that changed display string keep working: selection and
+the socket property travel with the string."
+  :type '(choice (const :tag "Off -- snapshot at open" nil)
+                 (integer :tag "Seconds between refreshes"))
+  :group 'daemonctl)
+
 (defun daemonctl--completion-table (cands)
   "Return a completion table for candidate strings CANDS
-with completion category `daemonctl-category'."
+with completion category `daemonctl-category'.
+While the minibuffer is open, `daemonctl--live-cands' (kept
+current by `daemonctl--live-refresh') takes precedence over the
+static CANDS."
   (lambda (str pred action)
     (if (eq action 'metadata)
         `(metadata (category . ,daemonctl-category))
-      (complete-with-action action cands str pred))))
+      (complete-with-action action (or daemonctl--live-cands cands) str pred))))
 
 (defun daemonctl--wait-for-daemon (name)
   "Wait for daemon NAME's socket to appear and report the result."
@@ -693,6 +717,36 @@ and dies when its first client frame fails."
       ;; daemon is up -- attach right away, no second completion round needed
       (daemonctl--attach (expand-file-name name (daemonctl--socket-dir))))))
 
+(defun daemonctl--live-refresh ()
+  "Re-query daemon state and redraw the open completion UI.
+Runs on `daemonctl--live-timer' while the `daemonctl' minibuffer
+is open; a no-op (and self-disabling) once the minibuffer is gone."
+  (if (not (minibufferp))
+      (daemonctl--stop-live-refresh)
+    (setq daemonctl--alist (daemonctl--daemons)
+          daemonctl--live-cands (mapcar #'car daemonctl--alist))
+    (cond
+     ((and (fboundp 'vertico--exhibit) (minibufferp))
+      (ignore-errors (vertico--exhibit)))
+     ((get-buffer-window "*Completions*" t)
+      ;; stock UI: re-render the *Completions* buffer in place
+      (ignore-errors (minibuffer-completion-help))))))
+
+(defun daemonctl--start-live-refresh ()
+  "Start `daemonctl--live-timer' if `daemonctl-live-refresh' is set."
+  (when (and daemonctl-live-refresh (null daemonctl--live-timer))
+    (setq daemonctl--live-timer
+          (run-with-timer daemonctl-live-refresh
+                          daemonctl-live-refresh
+                          #'daemonctl--live-refresh))))
+
+(defun daemonctl--stop-live-refresh ()
+  "Cancel `daemonctl--live-timer' and clear the live candidate list."
+  (when daemonctl--live-timer
+    (cancel-timer daemonctl--live-timer)
+    (setq daemonctl--live-timer nil))
+  (setq daemonctl--live-cands nil))
+
 ;;;###autoload
 (defun daemonctl ()
   "Select an emacs daemon and open a new client frame for it.
@@ -724,7 +778,10 @@ to start one."
                       ;; in the *Completions* buffer: C-k kills the candidate
                       ;; under point (see its docstring).  Harmless in other
                       ;; completions' buffers: not daemon candidates -> message.
-                      (define-key completion-list-mode-map (kbd "M-k") #'daemonctl--kill-from-completions))
+                      (define-key completion-list-mode-map (kbd "M-k") #'daemonctl--kill-from-completions)
+                      ;; live refresh: timer alive only while this minibuffer exists
+                      (add-hook 'minibuffer-exit-hook #'daemonctl--stop-live-refresh)
+                      (daemonctl--start-live-refresh))
                   (completing-read
                    daemonctl-prompt
                    (daemonctl--completion-table (mapcar #'car daemons))
