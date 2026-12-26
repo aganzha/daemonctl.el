@@ -463,16 +463,88 @@ on platforms without process args the glob is used as-is."
   "Return a list of daemon socket names (no directory part)."
   (mapcar #'file-name-nondirectory (daemonctl--list-socket-paths)))
 
+(defcustom daemonctl-candidate-columns
+  (list #'daemonctl--column-current-line)
+  "Extra columns shown next to each daemon in the `daemonctl' list.
+A list of functions, each called with one argument, the daemon's
+socket path, and returning a string (or nil to skip).  The
+strings are appended to the candidate's display text, separated
+by two spaces, aligned in columns across all candidates."
+  :type '(repeat function)
+  :group 'daemonctl)
+
+(defconst daemonctl--current-line-query
+  '(progn
+     ;; the daemon's own `current-buffer' is NOT what a client frame
+     ;; showed (frame-local, dies with the frame) -- ask for the MRU
+     ;; file buffer from the global `buffer-list' instead; selecting a
+     ;; buffer in a client frame moves it to the front of that list.
+     (let ((buf (or (seq-find #'buffer-file-name (buffer-list))
+                    (current-buffer))))
+       (with-current-buffer buf
+         (buffer-substring-no-properties
+          (line-beginning-position)
+          (min (line-end-position) (+ (line-beginning-position) 80))))))
+  "Form sent to a daemon: first 80 chars of the current line of its
+most recently used file buffer.")
+
+(defun daemonctl--column-current-line (socket)
+  "First 80 chars of the current buffer's current line on daemon SOCKET.
+Queried with `server-eval-at'; an unreachable daemon yields \"\".
+NOTE: `server-eval-at' has no timeout -- a wedged (but alive)
+daemon would block the completion list.  Sockets listed here are
+verified live, so in practice only a hung daemon can cause this."
+  (require 'server)
+  (let ((result (ignore-errors
+                  (string-trim
+                   (server-eval-at socket daemonctl--current-line-query)))))
+    (message "daemonctl: column query on %s -> %S" socket result)
+    (or result "")))
+
+(defun daemonctl--column-widths (sockets)
+  "Return per-column max widths for SOCKETS' `daemonctl-candidate-columns'."
+  (let ((widths (make-vector (length daemonctl-candidate-columns) 0)))
+    (dolist (socket sockets)
+      (let ((i 0))
+        (dolist (fn daemonctl-candidate-columns)
+          (let* ((s (or (ignore-errors (funcall fn socket)) ""))
+                 (w (length s)))
+            (when (> w (aref widths i)) (aset widths i w)))
+          (setq i (1+ i)))))
+    (append widths nil)))
+
+(defun daemonctl--format-daemon-candidate (socket widths)
+  "Return the display string for daemon SOCKET, aligned to WIDTHS."
+  (let ((parts nil) (i 0))
+    (dolist (fn daemonctl-candidate-columns)
+      (let ((s (or (ignore-errors (funcall fn socket)) "")))
+        (push (truncate-string-to-width
+               s (nth i widths) 0 ?\s)
+              parts))
+      (setq i (1+ i)))
+    (when parts
+      (setq parts (nreverse parts)))
+    (propertize
+     (concat (file-name-nondirectory socket)
+             (mapconcat (lambda (s) (concat "  " s)) parts ""))
+     'daemonctl--socket socket)))
+
 (defun daemonctl--daemons ()
   "Return an alist of (display-string . socket-path) for running daemons.
 All daemons are listed, including the one the current instance is
-a client of."
-  (mapcar
-   (lambda (socket)
-     (cons (propertize (file-name-nondirectory socket)
-                       'daemonctl--socket socket)
-           socket))
-   (daemonctl--list-socket-paths)))
+a client of.  The display string is the daemon name plus the
+extra columns of `daemonctl-candidate-columns' (if any)."
+  (let* ((sockets (daemonctl--list-socket-paths))
+         (widths (daemonctl--column-widths sockets)))
+    (message "daemonctl: daemons=%S columns=%S widths=%S"
+             (mapcar #'file-name-nondirectory sockets)
+             (length daemonctl-candidate-columns)
+             widths)
+    (mapcar
+     (lambda (socket)
+       (cons (daemonctl--format-daemon-candidate socket widths)
+             socket))
+     sockets)))
 
 (defcustom daemonctl-client-env nil
   "Extra environment for the emacsclient started by `daemonctl--attach'.
@@ -649,7 +721,10 @@ to start one."
                    'daemonctl-history))))
       (message "daemonctl: choice=%S" choice)
       (when-let ((entry (assoc choice daemons)))
-        (let ((socket (cdr entry)))
+        ;; the display string may carry extra columns; the socket is
+        ;; always in its `daemonctl--socket' text property
+        (let ((socket (or (get-text-property 0 'daemonctl--socket choice)
+                          (cdr entry))))
           (if (equal socket (daemonctl--current-socket))
               (message "daemonctl: %s is the daemon this Emacs is already connected to; not attaching" (file-name-nondirectory socket))
             (daemonctl--attach socket)))))))
@@ -795,7 +870,8 @@ corresponding daemon is told to kill itself.  Asks for
 confirmation first."
   (interactive "sDaemon to kill: ")
   (message "daemonctl: kill-daemon target=%S alist=%S" target daemonctl--alist)
-  (let ((socket (or (cdr (assoc target daemonctl--alist))
+  (let ((socket (or (get-text-property 0 'daemonctl--socket target)
+                    (cdr (assoc target daemonctl--alist))
                     (user-error "No such emacs daemon: %s" target))))
     (when (yes-or-no-p (format "Kill emacs daemon %s? " (file-name-nondirectory socket)))
       (message "daemonctl: confirmed, sending quit to socket=%s" socket)
