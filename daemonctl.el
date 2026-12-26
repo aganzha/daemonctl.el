@@ -227,6 +227,33 @@ indicator), so the per-daemon file name would be wrong."
 
 (add-hook 'after-init-hook #'daemonctl--desktop-setup)
 
+(defun daemonctl--select-last-buffer ()
+  "In a new client frame, show the daemon's most recent file buffer.
+`desktop-read' restores buffers but the daemon's `current-buffer'
+stays *scratch*, and a fresh emacsclient frame shows exactly that
+-- buffer lists are global, but what a frame DISPLAYS is
+frame-local state that dies with the frame.  Pick the topmost
+live file buffer from `buffer-list' (MRU order) and select it."
+  (let ((buf (seq-find
+              (lambda (b)
+                (and (buffer-file-name b)
+                     (not (string-prefix-p " " (buffer-name b)))))
+              (buffer-list))))
+    (when buf
+      (set-window-buffer nil buf))))
+
+(defun daemonctl--setup-frame-buffer ()
+  "Install `daemonctl--select-last-buffer' in this daemon."
+  (when (daemonp)
+    ;; optional arg: `server-after-make-frame-hook' is documented to
+    ;; receive the new frame, but some versions call it with none;
+    ;; either way the hook runs with the new frame selected.
+    (add-hook 'server-after-make-frame-hook
+              (lambda (&optional _frame)
+                (daemonctl--select-last-buffer)))))
+
+(add-hook 'after-init-hook #'daemonctl--setup-frame-buffer)
+
 (daemonctl--apply-frame-params)
 
 (defun daemonctl--socket-indicator ()
