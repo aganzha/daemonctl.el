@@ -411,17 +411,28 @@ Mirrors the charset accepted by server.el for socket file names."
 (defun daemonctl--daemon-names ()
   "Return daemon socket names seen in the process table.
 Uses built-in `list-system-processes'/`process-attributes' instead
-of shelling out to `ps'.  Any `emacs' process (but not
-`emacsclient') running with a --daemon argument counts; the plain
-`--daemon' form maps to the default name `server'.  May be empty
-when the platform does not expose process arguments (then socket
-discovery falls back to the socket directory alone)."
+of shelling out to `ps'.  Only processes whose PROGRAM (argv[0])
+is an emacs binary count.  The emacs/emacsclient test is done on
+the first argument token ONLY -- a word-match over the whole args
+string wrongly excludes a daemon NAMED \"emacsclient\"
+(`emacs --daemon=emacsclient': the word `emacsclient' appears in
+its own daemon-name token).  The plain `--daemon' form maps to the
+default name `server'.  May be empty when the platform does not
+expose process arguments (then socket discovery falls back to the
+socket directory alone)."
   (let ((names nil))
     (dolist (pid (list-system-processes))
       (let ((args (alist-get 'args (process-attributes pid))))
         (when (and args
-                   (string-match-p "\\<emacs\\>" args)
-                   (not (string-match-p "\\<emacsclient\\>" args))
+                   ;; argv[0] is the program; daemon names never
+                   ;; contain whitespace, so token 1 is reliable
+                   (string-match "\\`\\([^ \t]+\\)" args)
+                   (string-match-p
+                    "\\`[^/]*\\<emacs\\>\\(?:\\.exe\\)?\\'"
+                    (match-string 1 args))
+                   (not (string-match-p
+                         "\\`[^/]*\\<emacsclient\\>\\(?:\\.exe\\)?\\'"
+                         (match-string 1 args)))
                    (string-match
                     (concat "--daemon\\(?:=\\|\\s-+\\)\\("
                             (daemonctl--socket-name-regexp)
