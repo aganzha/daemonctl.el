@@ -1,11 +1,11 @@
 # daemonctl.el — Architecture
 
-Single-file Emacs package (`daemonctl.el`, ~590 lines, `lexical-binding: t`, requires Emacs 30.2) that lets a user discover, connect to, create and kill running Emacs daemons, and persists/restores each daemon's session state (desktop.el). Located at `/home/aganzha/daemonctl/`. No dependencies on third-party packages (embark was removed; vertico is NOT a dependency — the package works with any completion UI).
+Single-file Emacs package (`daemonctl.el`, ~890 lines, `lexical-binding: t`, requires Emacs 30.2) that lets a user discover, connect to, create and kill running Emacs daemons, and persists/restores each daemon's session state (desktop.el). Located at `~/daemonctl/`. No dependencies on third-party packages (vertico is NOT a dependency — the package works with any completion UI).
 
 ## Core concepts
 
-- **A daemon IS its socket name.** Daemons are discovered via `ps aux` (any `emacs --daemon=NAME` / `--daemon` process), then mapped onto real unix sockets found in the socket dir (`daemonctl--socket-dir`: `daemonctl-socket-dir` or `$XDG_RUNTIME_DIR/emacs` or `$TMPDIR/emacs$UID`). Socket validity is checked by `daemonctl--socket-p` (`file-socket-p`, with a fallback reading the mode string's leading `s`). There is no rename: name == socket filename.
-- **`daemonctl--alist`** is the session cache: alist of `(display-string . socket-path)`. Display strings are propertized with `daemonctl--socket` = full socket path (set in `daemonctl--daemons`). Refreshed at every `daemonctl` invocation.
+- **A daemon IS its socket name.** Discovery is glob-first: the socket dir (`daemonctl--socket-dir`: `daemonctl-socket-dir` or `$XDG_RUNTIME_DIR/emacs` or `$TMPDIR/emacs$UID`) is listed, names filtered against the `server-name` charset (`daemonctl--socket-name-regexp`), and each candidate verified live with `daemonctl--socket-p` (`file-socket-p`, fallback on the mode string's leading `s` — drops stale sockets from crashed daemons). When the process table exposes args (`list-system-processes`/`process-attributes`, no `ps` subprocess — replaced the old `ps aux` scraping and its brittle column-counting regexp), the glob is narrowed to names with a running `emacs --daemon=NAME` process (`daemonctl--daemon-names`); on platforms without process args the glob is used as-is. There is no rename: name == socket filename.
+- **`daemonctl--alist`** is the session cache: alist of `(display-string . socket-path)`. Display strings are the daemon name plus the extra columns of `daemonctl-candidate-columns`, aligned to per-column max widths; propertized with `daemonctl--socket` = full socket path (set in `daemonctl--daemons`). Refreshed at every `daemonctl` invocation. Because display string != daemon name, all consumers resolve the socket via the `daemonctl--socket` text property FIRST, alist lookup as fallback (attach + kill both do this).
 - **External processes** do all real work: `emacs --daemon=NAME` to create, `emacsclient -s SOCKET -e daemonctl-kill-expression` to kill, `emacsclient -n -c -s SOCKET` to attach.
 
 ## Entry point: `daemonctl` (interactive, bound `C-c a` via user's use-package)
@@ -16,7 +16,9 @@ Single-file Emacs package (`daemonctl.el`, ~590 lines, `lexical-binding: t`, req
    - `M-c` → `daemonctl-new-daemon` (create)
    - `M-k` → `daemonctl--kill-from-minibuffer` (kill)
    `minibuffer-local-map` is used (not `minibuffer-local-completion-map`) because `vertico-map` is a **copy** of the base maps made at vertico load time — later changes to the parents never reach vertico; `minibuffer-local-map` bindings DO work under vertico. Unmodified letters are NOT bound: they must remain usable as filter input.
-4. On RET / successful selection, attaches via `daemonctl--attach`.
+4. On RET / successful selection, attaches via `daemonctl--attach` (socket from the `daemonctl--socket` text property of the chosen display string).
+
+**Candidate columns.** `daemonctl-candidate-columns` is a list of functions (socket-path → string). `daemonctl--column-widths` measures each column's max width across candidates; `daemonctl--format-daemon-candidate` appends the values space-separated, padded with `truncate-string-to-width` so columns line up. Default column: `daemonctl--column-current-line` — first 80 chars of the current line of the daemon's **MRU file buffer** via `server-eval-at` (`daemonctl--current-line-query`). It deliberately does NOT read the daemon's `current-buffer`: that stays `*scratch*` forever (see "Reconnect UX" below) — instead it takes the first file buffer of the daemon's global `buffer-list`, which selecting a buffer in a client frame moves to the front. `server-eval-at` has NO timeout: a wedged-but-alive daemon would block the completion list (live-verified sockets make this unlikely); failures yield `""` via `ignore-errors`. Adding a column function later = append to the defcustom list.
 
 **CRITICAL Emacs gotchas learned here (do not regress):**
 
@@ -46,7 +48,7 @@ Removed on purpose: the "Kill which emacs daemon:" second `completing-read` prom
 
 ## New-daemon flow
 
-`M-c` → `daemonctl-new-daemon` → if `(minibufferp)`: schedule `daemonctl--new-daemon-at-top`, clear input, exit → timer prompts "New emacs daemon name: ", validates (`[A-Za-z0-9_.-]+`, non-empty, not existing), strips `DISPLAY`/`WAYLAND_DISPLAY`/`GDK_BACKEND`/`XDG_SESSION_TYPE`/`QT_QPA_PLATFORM` from `process-environment` (a pgtk daemon inheriting DISPLAY connects GTK and dies when its first client frame fails), starts `emacs --daemon=NAME`, waits for the socket (`daemonctl--wait-for-daemon`, 15s).
+`M-c` → `daemonctl-new-daemon` → if `(minibufferp)`: schedule `daemonctl--new-daemon-at-top`, clear input, exit → timer prompts "New emacs daemon name: ", validates (`[A-Za-z0-9_.-]+`, non-empty, not existing), strips `DISPLAY`/`WAYLAND_DISPLAY`/`GDK_BACKEND`/`XDG_SESSION_TYPE`/`QT_QPA_PLATFORM` from `process-environment` (a pgtk daemon inheriting DISPLAY connects GTK and dies when its first client frame fails), starts `emacs --daemon=NAME`, waits for the socket (`daemonctl--wait-for-daemon`, 15s — returns t/nil now) and, ON SUCCESS, **attaches immediately** (`daemonctl--attach`) — no second completion round: create → type name → frame appears.
 
 ## Attach flow and the "pure-GTK under X Window System" warning
 
@@ -58,13 +60,18 @@ Fix: `daemonctl--wayland-display` (`WAYLAND_DISPLAY`, falling back to a `wayland
 
 Note: this cannot be filtered inside Emacs (the dialog comes from GTK at frame creation), and it is not visible to the daemon's own `daemonp`/`pgtk-initialized` state — the trigger is purely the `-display` argument the client sends.
 
-## Mode-line indicator
+## Reconnect UX: buffer & window restore (frame-local display state)
+
+**The core insight, verified three ways in this package: buffers live in the daemon, but WHAT A FRAME DISPLAYS is frame-local state that dies with the frame.** A daemon's own `current-buffer` stays `*scratch*` forever; desktop restore materializes buffers into the daemon but a fresh emacsclient frame still shows the daemon's `current-buffer`; disconnecting loses the layout. Perspective.el-style "resume where I was" therefore needs explicit re-display on each new client frame:
+
+- **Last buffer** (`daemonctl--select-last-buffer`, installed in daemons from `after-init-hook` via `daemonctl--setup-frame-buffer`): on `server-after-make-frame-hook`, select the daemon's MRU file buffer (first entry of the global `buffer-list` that has `buffer-file-name` and isn't a hidden `" "`-prefixed buffer) into the new frame's window. Selecting a buffer in a client frame moves it up the global MRU list, so this is "last edited". The hook lambda takes `(&optional _frame)` — some Emacs versions call `server-after-make-frame-hook` with NO argument (a required-arg lambda died "Wrong number of arguments ... anonymous-lambda, 0").
+- **Window layout** (`daemonctl-restore-window-state`, t): `daemonctl--remember-window-state` snapshots the MRU frame's window tree with `window-state-get` — only if it has ≥2 windows and shows a file buffer (single-window layouts are covered by the last-buffer path). Snapshots: periodic timer (shares `daemonctl-desktop-autosave` interval), `kill-emacs-hook`, AND `run-at-time 0` on `server-after-make-frame-hook` (captures the layout at disconnect time). `daemonctl--restore-window-state` re-applies with `window-state-put` on each new client frame (with `(set 'window-restore-keep-point t)` — another special var, `set` not `let`). Net effect: split → disconnect → reconnect → same split; works like perspective.el but per-daemon and without dependencies.
 
 ## Desktop persistence (per-daemon session state)
 
 Each daemon saves/loads its own desktop file: `daemonctl-desktop-dir` (default `~/.emacs.d/daemonctl/`), file `desktop-<server-name>.el` (`daemonctl--desktop-file`). The package creates the dir itself (`make-directory ... t`) — no manual setup.
 
-**Config:** `daemonctl-desktop-restore-on-start` (t), `daemonctl-desktop-autosave` (nil = save only on kill; non-nil = seconds between buffer-only autosaves via a `run-with-timer`).
+**Config:** `daemonctl-desktop-restore-on-start` (t), `daemonctl-desktop-autosave` (30 = seconds between buffer-only autosaves via a `run-with-timer`; nil = save only on kill — **the value must be a positive NUMBER or nil, never `t`**: `t` was passed to `run-with-timer` as SECONDS, errored in the daemon's `after-init-hook`, and the daemon died before `server-start` — i.e. "new daemon never comes up". `daemonctl--desktop-setup` now guards with `(numberp ...)` + `(> ... 0)`).
 
 **Save paths:**
 - Kill-time: `kill-emacs-hook` → `daemonctl--desktop-save-on-kill` → `daemonctl--desktop-save t` — desktop INCLUDING frameset (`desktop-restore-frames` t): window layouts of all client frames.
@@ -107,9 +114,11 @@ Shows the current daemon's socket name in red at the END of the global mode line
 
 ## Debugging
 
-Extensive `(message "daemonctl: ...")` traces throughout: socket dir, ps lines, matched names, socket probes, candidates, "binding" confirmation at minibuffer setup, selection resolution (exact/prefix/empty), kill target and alist, new-daemon name. Debug via `*Messages*` (in a daemon: `emacsclient -s SOCK -e '(with-current-buffer "*Messages*" (substring (buffer-string) -200))'` — this is how desktop restore failures were diagnosed). NOTE: user tests by starting fresh `emacs --daemon=NAME` + `emacsclient`; **never byte-compile the file** — a stale `daemonctl.elc` next to the source once shadowed the .el and caused a long "it doesn't work" detour. Also: remote diagnosis via `emacsclient -s SOCK -e '(expr)'` with `condition-case` wrapping is the primary debugging tool for daemon-state questions (hook membership, variables, forced saves).
+Extensive `(message "daemonctl: ...")` traces throughout: socket dir, dir candidates, daemon names from the process table, column queries (`daemonctl: column query on ... -> ...` — shows each `server-eval-at` result, nil means the eval failed, `""` means empty line), candidate widths, "binding" confirmation at minibuffer setup, selection resolution (exact/prefix/empty), kill target and alist, new-daemon name. Debug via `*Messages*` (in a daemon: `emacsclient -s SOCK -e '(with-current-buffer "*Messages*" (substring (buffer-string) -200))'` — this is how desktop restore failures were diagnosed). NOTE: user tests by starting fresh `emacs --daemon=NAME` + `emacsclient`; **never byte-compile the file** — a stale `daemonctl.elc` next to the source once shadowed the .el and caused a long "it doesn't work" detour. Also: remote diagnosis via `emacsclient -s SOCK -e '(expr)'` with `condition-case` wrapping is the primary debugging tool for daemon-state questions (hook membership, variables, forced saves).
 
 ## History / removed features (context)
 
 - embark actions keymap (`daemonctl-map`, `embark-keymap-alist` registration, `daemonctl-kill-daemon` interactive variant) — removed; minibuffer keys replaced it.
 - `daemonctl-category` defcustom still exists and is used for the completion table metadata (marginalia annotation); no embark dispatch anymore.
+- `ps aux` scraping in `daemonctl--list-socket-paths` — replaced by `list-system-processes`/`process-attributes` + socket-dir glob (see Core concepts); the old regexp counted `ps` output columns (`\\(?:\\S-+\\s-+\\){10}`), which breaks on other `ps` formats.
+- emacs without built-in daemon enumeration: confirmed there is NO list-daemons API in server.el or elsewhere — `server-socket-dir`/`server-auth-dir` (locations), `server-name`/`server-process` (this instance only), `server-eval-at` (talk to a known socket, no discovery), `server-running-p` (unreliable file heuristic), `daemonp` (am I a daemon) — that's the whole surface; hence the socket-dir glob design above.
