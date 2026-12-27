@@ -712,15 +712,36 @@ and from a sentinel/timer the current buffer is arbitrary."
         ;; `daemonctl' call rebuilds from the now-fresh cache).
         ;; Reset `vertico--input' to force a full recompute, then
         ;; restore the highlighted candidate if it still exists.
+        ;;
+        ;; GOTCHA #2 (with vertico-count < candidate count): vertico
+        ;; renders only a WINDOW of the candidate list and tracks the
+        ;; visible range in `vertico--start'.  A full recompute with
+        ;; changed display strings (live-refresh, once per tick)
+        ;; resets that window to the top -- yanking the user's
+        ;; scrolled viewport once per second.  So: remember
+        ;; `vertico--start' across the recompute and re-apply it,
+        ;; clamped so it can't point past the (possibly shrunken)
+        ;; candidate list.  If the highlighted candidate fell outside
+        ;; the restored viewport, vertico re-scrolls around it anyway
+        ;; (its own display logic follows `vertico--index').
         (ignore-errors
-          (let ((selected (and (fboundp 'vertico--candidate)
-                               (ignore-errors (vertico--candidate)))))
+          (let* ((selected (and (fboundp 'vertico--candidate)
+                                (ignore-errors (vertico--candidate))))
+                 ;; visible window start BEFORE the recompute
+                 (start (and (boundp 'vertico--start)
+                             (numberp vertico--start)
+                             vertico--start)))
             (setq vertico--input nil)
             (vertico--exhibit)
             (when (and selected (boundp 'vertico--candidates))
               (let ((pos (seq-position vertico--candidates selected)))
                 (when pos
                   (setq vertico--index pos)
+                  (when start
+                    (setq vertico--start
+                          (min (max 0 start)
+                               (max 0 (- (length vertico--candidates)
+                                         (or (bound-and-true-p vertico-count) 1))))))
                   (vertico--exhibit)))))))
        ((get-buffer-window "*Completions*" t)
         ;; stock UI: re-render the *Completions* buffer in place
