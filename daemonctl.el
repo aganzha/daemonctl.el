@@ -512,51 +512,67 @@ by two spaces, aligned in columns across all candidates."
   :type '(repeat function)
   :group 'daemonctl)
 
-(defconst daemonctl--current-line-query
-  '(progn
-     ;; v3: the DISPLAYED buffer of the newest CLIENT frame.  The
-     ;; daemon's own `current-buffer' is NOT what a client frame showed
-     ;; (frame-local, dies with the frame), and the v2 MRU file-buffer
-     ;; heuristic went stale whenever the user edited in a window whose
-     ;; buffer was not at the front of `buffer-list', or sat in a
-     ;; non-file buffer (magit/dired/shell) -- then some OTHER file
-     ;; buffer's line was shown and user edits never appeared.
-     ;; GOTCHA: a daemon ALWAYS has a hidden initial frame (it survives
-     ;; forever and shows *scratch*), so a bare (car (last
-     ;; (frame-list))) returns "" after the last client disconnects --
-     ;; filter to frames with a `client' parameter (made by
-     ;; emacsclient), take the newest of those, and reject hidden
-     ;; " "-prefixed buffers; fall back to the MRU file buffer when the
-     ;; daemon is frameless (between clients).
-     (let* ((client-frames
-             (seq-filter (lambda (f) (frame-parameter f 'client))
-                         (frame-list)))
-            (frame (car (last client-frames)))
-            (frame-buf (and frame
-                            (window-buffer (frame-selected-window frame))))
-            (buf (if (and frame-buf
-                          (not (string-prefix-p " " (buffer-name frame-buf))))
-                     frame-buf
-                   (or (seq-find
-                        (lambda (b)
-                          (and (buffer-file-name b)
-                               (not (string-prefix-p " " (buffer-name b)))))
-                        (buffer-list))
-                       (current-buffer)))))
-       (with-current-buffer buf
-         (buffer-substring-no-properties
-          (line-beginning-position)
-          (min (line-end-position) (+ (line-beginning-position) 80))))))
-  "Form sent to a daemon: first 80 chars of the current line of the
-buffer displayed in its newest client frame.")
+(defun daemonctl-server-status ()
+  "Server side (runs IN the daemon): status payload for the list column.
+First 80 chars of the current line of the buffer displayed in the
+daemon's newest client frame.
 
-(defconst daemonctl--current-line-query-string
-  "(progn (let* ((client-frames (seq-filter (lambda (f) (frame-parameter f 'client)) (frame-list))) (frame (car (last client-frames))) (frame-buf (and frame (window-buffer (frame-selected-window frame)))) (buf (if (and frame-buf (not (string-prefix-p \" \" (buffer-name frame-buf)))) frame-buf (or (seq-find (lambda (b) (and (buffer-file-name b) (not (string-prefix-p \" \" (buffer-name b))))) (buffer-list)) (current-buffer))))) (with-current-buffer buf (buffer-substring-no-properties (line-beginning-position) (min (line-end-position) (+ (line-beginning-position) 80))))))"
-  "String form of `daemonctl--current-line-query' for `emacsclient -e'.
-v3: the daemon's own `current-buffer' stays *scratch*
-(frame-local state) and the v2 MRU-file-buffer heuristic went
-stale, hence the displayed-buffer-of-newest-frame lookup.
-MUST stay in sync with `daemonctl--current-line-query'.")
+The query itself is ALWAYS just one call of this function
+(`daemonctl--line-query-string'); the wire protocol is frozen
+here.  When the payload grows (e.g. a task/gptel status struct),
+extend THIS function's return value and do any formatting on the
+CALLER side -- the query string never changes.
+
+v3 lookup rationale: the daemon's own `current-buffer' is NOT
+what a client frame showed (frame-local state that dies with the
+frame), and the v2 MRU file-buffer heuristic went stale whenever
+the user edited in a window whose buffer was not at the front of
+`buffer-list', or sat in a non-file buffer (magit/dired/shell)
+-- then some OTHER file buffer's line was shown and user edits
+never appeared.
+GOTCHA: a daemon ALWAYS has a hidden initial frame (it survives
+forever and shows *scratch*), so a bare (car (last
+(frame-list))) returns \"\" after the last client disconnects --
+filter to frames with a `client' parameter (made by
+emacsclient), take the newest of those, and reject hidden
+\" \"-prefixed buffers; fall back to the MRU file buffer when the
+daemon is frameless (between clients)."
+  (let* ((client-frames
+          (seq-filter (lambda (f) (frame-parameter f 'client))
+                      (frame-list)))
+         (frame (car (last client-frames)))
+         (frame-buf (and frame
+                         (window-buffer (frame-selected-window frame))))
+         (buf (if (and frame-buf
+                       (not (string-prefix-p " " (buffer-name frame-buf))))
+                  frame-buf
+                (or (seq-find
+                     (lambda (b)
+                       (and (buffer-file-name b)
+                            (not (string-prefix-p " " (buffer-name b)))))
+                     (buffer-list))
+                    (current-buffer)))))
+    (with-current-buffer buf
+      (buffer-substring-no-properties
+       (line-beginning-position)
+       (min (line-end-position) (+ (line-beginning-position) 80))))))
+
+(defconst daemonctl--line-query-string
+  "(daemonctl-server-status)"
+  "Frozen wire protocol: every line query is exactly this one
+function call over `emacsclient -e'.  Requires the daemon to have
+daemonctl.el loaded -- an explicit invariant of this package
+(daemons are created by `daemonctl-new-daemon' with the user's
+init, and `daemonctl--setup-frame-buffer'/kill hooks assume it
+too).  If a queried daemon lacks the function (foreign daemon),
+the query fails, the sentinel drops the cache entry and the
+column shows \"\" -- same graceful degradation as before.
+
+Earlier revisions sent a hand-printed copy of the whole query
+sexp (`daemonctl--current-line-query-string'), which had to be
+kept in sync with the readable form by hand -- removed.  Never
+reintroduce an embedded Lisp-in-string: extend
+`daemonctl-server-status' instead.")
 
 (defvar daemonctl--line-cache (make-hash-table :test 'equal)
   "Socket path -> last known current-line string.
@@ -602,7 +618,7 @@ waits on a daemon and C-g / ESC ESC ESC always work instantly."
                                     ;; fires and the whole prompt hangs.
                                     "-a" "false"
                                     "-s" socket "-e"
-                                    daemonctl--current-line-query-string)))
+                                    daemonctl--line-query-string)))
           (puthash socket proc daemonctl--line-procs)
           (set-process-sentinel
            proc
