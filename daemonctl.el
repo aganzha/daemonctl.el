@@ -369,13 +369,46 @@ See `daemonctl-restore-window-state'."
 (defvar daemonctl--alist nil
   "Alist of (display-string . socket-path).")
 
+(defcustom daemonctl-debug nil
+  "When non-nil, trace daemonctl's refresh pipeline to stderr.
+Output goes through `external-debugging-output' -- i.e. to the
+terminal (or file, `emacs 2> daemonctl.log') -- NOT to *Messages*:
+the interesting events (sentinels, timer ticks) fire while the
+minibuffer is open, where echo-area messages are dropped.  Off by
+default: the trace fires many times per second while a prompt is
+open.  This is how the live-refresh hang was diagnosed -- see
+ARCHITECTURE.md, \"The live-refresh hang\".")
+
+(defvar daemonctl--debug-depth 0
+  "Current synchronous nesting depth of traced daemonctl calls.
+Line d0 = event-loop level (timer tick, sentinel); d1+ means a
+synchronous re-entry happened INSIDE that call -- exactly the
+shape that hangs the session.")
+
+(defun daemonctl--dlog (fmt &rest args)
+  "Trace to stderr (via `external-debugging-output') when `daemonctl-debug'.
+Each line carries an absolute timestamp and the current
+`daemonctl--debug-depth', so a synchronous nest is visible as
+d1/d2/... lines sandwiched between the d0 lines of the caller."
+  (when daemonctl-debug
+    (princ (format "%.3f d%d daemonctl: %s\n"
+                   (float-time)
+                   daemonctl--debug-depth
+                   (apply #'format fmt args))
+           #'external-debugging-output)))
+
 (defun daemonctl--message (format &rest args)
   "Like `message', but silent while a minibuffer window is active.
 daemonctl's debug traces spam the echo area and are lost anyway
 while a prompt (including daemonctl's own) sits in the
 minibuffer -- there they are pure noise, so they are dropped.
 Outside of a minibuffer the message goes through as usual and
-lands in *Messages*."
+lands in *Messages*.  With `daemonctl-debug' every trace ALSO
+goes to stderr via `daemonctl--dlog' (echo-area suppression does
+not apply there -- that channel is the only way to observe the
+pipeline while a prompt is open)."
+  (when daemonctl-debug
+    (apply #'daemonctl--dlog format args))
   (unless (active-minibuffer-window)
     (apply #'message format args)))
 
@@ -628,9 +661,12 @@ interrupt a timer callback (quit is deferred until it returns), so
 a blocked `server-eval-at' inside the timer left the minibuffer
 unkillable for seconds.  With async queries the minibuffer never
 waits on a daemon and C-g / ESC ESC ESC always work instantly."
-  (dolist (socket (daemonctl--list-socket-paths))
+  (daemonctl--dlog "query-lines-async: begin")
+  (dolist (socket (daemonctl--cached-socket-paths))
     (let ((live (gethash socket daemonctl--line-procs)))
-      (unless (and live (process-live-p live))
+      (if (and live (process-live-p live))
+          (daemonctl--dlog "  %s: query already in flight" socket)
+        (daemonctl--dlog "  %s: spawning query" socket)
         (let* ((buf (generate-new-buffer " *daemonctl-line*"))
                (proc (start-process "daemonctl-line" buf
                                     daemonctl-emacsclient
@@ -646,7 +682,20 @@ waits on a daemon and C-g / ESC ESC ESC always work instantly."
           (puthash socket proc daemonctl--line-procs)
           (set-process-sentinel
            proc
+           ;; GOTCHA: process sentinels can fire TWO ways: from the
+           ;; command loop (true event-loop level, depth 0) OR nested
+           ;; while daemonctl code is already on the stack (inside
+           ;; vertico--exhibit, which pumps events during redisplay).
+           ;; The sentinel must NOT reset `daemonctl--debug-depth':
+           ;; doing that clobbers the outer redraw's depth and
+           ;; permanently disables the re-entrancy guard in
+           ;; `daemonctl--redraw' -- that was the live-refresh hang
+           ;; (2026-12-27 session).  Just log the CURRENT depth: the
+           ;; redraw guard sees depth > 0 for nested sentinels and
+           ;; drops their redraw (the next tick repaints anyway).
            (lambda (proc _event)
+             (daemonctl--dlog "sentinel: fired for %S exit=%s"
+                              proc (process-exit-status proc))
              (let* ((socket (daemonctl--socket-of-proc proc))
                     (text (and (buffer-live-p (process-buffer proc))
                                (with-current-buffer (process-buffer proc)
@@ -688,15 +737,30 @@ waits on a daemon and C-g / ESC ESC ESC always work instantly."
                ;; GOTCHA: `minibufferp' tests the CURRENT buffer, which
                ;; in a sentinel is never the minibuffer -- use
                ;; `active-minibuffer-window' to detect the open prompt.
-               (when (active-minibuffer-window)
+               (daemonctl--dlog "sentinel: publish+redraw %s" (or socket "?"))
+               (when (and (active-minibuffer-window)
+                          (zerop daemonctl--debug-depth))
                  (daemonctl--redraw))))))))))
 
-(defun daemonctl--redraw ()
+(cl-defun daemonctl--redraw ()
   "Rebuild the candidate list from the line cache and redraw the UI.
 No daemon I/O here -- safe to call from process sentinels.  The
 UI update runs with the minibuffer current: `vertico--exhibit'
 (and completion machinery generally) acts on the current buffer,
 and from a sentinel/timer the current buffer is arbitrary."
+  ;; SYNC-GUARD: one redraw at a time, event-loop level only.  A
+  ;; re-entrant call (a sentinel firing inside vertico--exhibit's
+  ;; event pumping, a hook, a re-entrant tick) is DROPPED: the next
+  ;; tick / sentinel repaints with fresh data anyway.  DO NOT reset
+  ;; `daemonctl--debug-depth' anywhere else (sentinels used to zero
+  ;; it -- that disabled this guard and caused the live-refresh hang:
+  ;; depth is maintained ONLY by the unwind-protected inc/dec below).
+  (when (> daemonctl--debug-depth 0)
+    (daemonctl--dlog "redraw: RE-ENTRANT call dropped (depth=%d)"
+                     daemonctl--debug-depth)
+    (cl-return-from daemonctl--redraw))
+  (daemonctl--dlog "redraw: begin (%d cached lines)"
+                   (hash-table-count daemonctl--line-cache))
   (setq daemonctl--alist (daemonctl--daemons)
         daemonctl--live-cands (mapcar #'car daemonctl--alist))
   (when-let ((mb (active-minibuffer-window)))
@@ -724,25 +788,36 @@ and from a sentinel/timer the current buffer is arbitrary."
         ;; candidate list.  If the highlighted candidate fell outside
         ;; the restored viewport, vertico re-scrolls around it anyway
         ;; (its own display logic follows `vertico--index').
+        ;;
+        ;; SYNC-NOTE: `vertico--exhibit' calls the completion table,
+        ;; which is `daemonctl--completion-table' -- DAEMONCTL CODE.
+        ;; Anything re-entrant here (a sentinel firing under exhibit's
+        ;; sit-for, a hook) hits the re-entrancy guard above and is
+        ;; dropped instead of recursing.
         (ignore-errors
+          (setq daemonctl--debug-depth (1+ daemonctl--debug-depth))
           (let* ((selected (and (fboundp 'vertico--candidate)
                                 (ignore-errors (vertico--candidate))))
                  ;; visible window start BEFORE the recompute
                  (start (and (boundp 'vertico--start)
                              (numberp vertico--start)
                              vertico--start)))
-            (setq vertico--input nil)
-            (vertico--exhibit)
-            (when (and selected (boundp 'vertico--candidates))
-              (let ((pos (seq-position vertico--candidates selected)))
-                (when pos
-                  (setq vertico--index pos)
-                  (when start
-                    (setq vertico--start
-                          (min (max 0 start)
-                               (max 0 (- (length vertico--candidates)
-                                         (or (bound-and-true-p vertico-count) 1))))))
-                  (vertico--exhibit)))))))
+            (unwind-protect
+                (progn
+                  (setq vertico--input nil)
+                  (vertico--exhibit)
+                  (when (and selected (boundp 'vertico--candidates))
+                    (let ((pos (seq-position vertico--candidates selected)))
+                      (when pos
+                        (setq vertico--index pos)
+                        (when start
+                          (setq vertico--start
+                                (min (max 0 start)
+                                     (max 0 (- (length vertico--candidates)
+                                               (or (bound-and-true-p vertico-count) 1))))))
+                        (vertico--exhibit)))))
+              (setq daemonctl--debug-depth
+                    (1- daemonctl--debug-depth))))))
        ((get-buffer-window "*Completions*" t)
         ;; stock UI: re-render the *Completions* buffer in place
         (ignore-errors (minibuffer-completion-help)))))))
@@ -840,7 +915,7 @@ follow, two spaces apart."
 All daemons are listed, including the one the current instance is
 a client of.  The display string is the daemon name plus the
 extra columns of `daemonctl-candidate-columns' (if any)."
-  (let* ((sockets (daemonctl--list-socket-paths))
+  (let* ((sockets (daemonctl--cached-socket-paths))
          (widths (daemonctl--column-widths sockets)))
     (daemonctl--message "daemonctl: daemons=%S columns=%S widths=%S"
              (mapcar #'file-name-nondirectory sockets)
@@ -851,6 +926,26 @@ extra columns of `daemonctl-candidate-columns' (if any)."
        (cons (daemonctl--format-daemon-candidate socket widths)
              socket))
      sockets)))
+
+(defvar daemonctl--socket-cache nil
+  "Cache of `daemonctl--list-socket-paths' results.
+Refreshed ONCE per live-refresh tick by
+`daemonctl--refresh-socket-cache' and read from everywhere else.
+Discovery is expensive (~100ms: a `list-system-processes' walk
+over /proc plus one connect() probe per daemon) -- without the
+cache it re-ran on EVERY redraw (sentinels fire 8+ times per
+second), which was the live-refresh hang of the 2026-12-27
+session.  Cache lives only while the prompt is open (cleared by
+`daemonctl--stop-live-refresh'), so freshly created daemons are
+picked up within one tick.")
+
+(defun daemonctl--refresh-socket-cache ()
+  "Re-run daemon discovery once and store it in `daemonctl--socket-cache'."
+  (setq daemonctl--socket-cache (daemonctl--list-socket-paths)))
+
+(defun daemonctl--cached-socket-paths ()
+  "Cached socket paths (see `daemonctl--socket-cache')."
+  (or daemonctl--socket-cache (daemonctl--list-socket-paths)))
 
 (defcustom daemonctl-client-env nil
   "Extra environment for the emacsclient started by `daemonctl--attach'.
@@ -922,16 +1017,24 @@ Refreshed periodically by `daemonctl--live-refresh' while the
 
 (defvar daemonctl--live-timer nil
   "Timer driving `daemonctl--live-refresh', or nil.")
+(defvar daemonctl--refresh-busy nil
+  "Re-entrancy guard for `daemonctl--live-refresh'.
+The timer must never re-enter itself: a tick that somehow blocks
+(a synchronous call buried in the redraw path) lets the next tick
+stack on top of the previous one -- timers are re-entrant by
+default in Emacs.  With the guard a re-entrant tick is skipped
+instead of nested; `daemonctl--debug-depth' already logs it as a
+d1 entry.")
 
 (defcustom daemonctl-live-refresh 1
   "Seconds between live refreshes of the `daemonctl' candidate list, or nil.
 When non-nil, a timer runs while the completion minibuffer is open,
 re-querying each daemon's current line (the
 `daemonctl--column-current-line' column) so the list shows what
-daemons are doing in real time.  Each refresh is synchronous
-(`server-eval-at'); keep the interval >= 1 to stay out of the way.
-Candidates that changed display string keep working: selection and
-the socket property travel with the string."
+daemons are doing in real time.  Queries are asynchronous
+(`daemonctl--query-lines-async'); keep the interval >= 1 to stay
+out of the way.  Candidates that changed display string keep
+working: selection and the socket property travel with the string."
   :type '(choice (const :tag "Off -- snapshot at open" nil)
                  (integer :tag "Seconds between refreshes"))
   :group 'daemonctl)
@@ -1027,11 +1130,30 @@ max-lisp-eval-depth\".  Sentinels call the I/O-free
   ;; buffer, which in a TIMER callback is never the minibuffer --
   ;; the timer kept self-cancelling on its first tick and live
   ;; refresh silently died 1s after the prompt opened.
-  (if (not (active-minibuffer-window))
-      (daemonctl--stop-live-refresh)
-    (daemonctl--query-lines-async)
-    ;; redraw with whatever the cache currently holds
-    (daemonctl--redraw)))
+  ;; GOTCHA #2: timers are RE-ENTRANT.  If one tick blocks somewhere
+  ;; inside the redraw path, the next tick stacks ON TOP of it --
+  ;; each nesting level re-queries and re-draws, a pile-up that ends
+  ;; as a dead, C-g-proof session.  The `daemonctl--refresh-busy'
+  ;; guard makes a re-entrant tick a no-op instead of a nest.
+  (if daemonctl--refresh-busy
+      (daemonctl--dlog "tick: SKIPPED, previous tick still on the stack")
+    (setq daemonctl--refresh-busy t)
+    (unwind-protect
+        (if (not (active-minibuffer-window))
+            (progn
+              (daemonctl--dlog "live-refresh: minibuffer gone, stopping")
+              (daemonctl--stop-live-refresh))
+          (daemonctl--dlog "tick: query+redraw")
+          ;; socket discovery is EXPENSIVE (~100ms: list-system-
+          ;; processes over /proc + a connect probe per daemon) -- it
+          ;; runs ONCE per tick here, never inside the per-sentinel
+          ;; redraws (which fire 8+ times per second once queries
+          ;; start answering).
+          (daemonctl--refresh-socket-cache)
+          (daemonctl--query-lines-async)
+          ;; redraw with whatever the cache currently holds
+          (daemonctl--redraw))
+      (setq daemonctl--refresh-busy nil))))
 
 (defun daemonctl--start-live-refresh ()
   "Start `daemonctl--live-timer' if `daemonctl-live-refresh' is set."
@@ -1046,7 +1168,8 @@ max-lisp-eval-depth\".  Sentinels call the I/O-free
   (when daemonctl--live-timer
     (cancel-timer daemonctl--live-timer)
     (setq daemonctl--live-timer nil))
-  (setq daemonctl--live-cands nil))
+  (setq daemonctl--live-cands nil
+        daemonctl--socket-cache nil))
 
 ;;;###autoload
 (defun daemonctl ()
@@ -1058,6 +1181,8 @@ starts a new daemon and \[daemonctl--kill-daemon] kills the one under point
 without leaving the minibuffer.  When no daemon is running, offer
 to start one."
   (interactive)
+  (setq daemonctl--debug-depth 0)
+  (daemonctl--dlog "daemonctl: open, depth reset")
   (let ((daemons (daemonctl--daemons)))
     (when (null daemons)
       (if (y-or-n-p "No running emacs daemons.  Start a new one? ")

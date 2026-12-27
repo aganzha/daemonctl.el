@@ -78,18 +78,23 @@ The default candidate column shows, per daemon, "what the user is looking at" �
 
 **`daemonctl-desktop-autosave` is NOT involved in line freshness** — it only snapshots the desktop FILE to disk; the column is live-queried. Note "changed line" means point MOVED to a different line (the query reads the line at point); an in-place edit with point parked on the same line updates the line's TEXT in the column (it is read live from the buffer, not the file), but nothing about the answer changes *which line* is read.
 
+## The live-refresh hang (2026-12-27 session, do not regress)
+
+With several daemons running (8), pressing `C-c a` in a FRESH emacs hard-hung the session: no C-g, no exit, only `kill -9`. `daemonctl-live-refresh` nil made it work — so the loop is in the timer/sentinel/redraw cycle.
+
+**Diagnosed by the stderr trace (`daemonctl-debug`):** the log showed NO re-entrancy (all d0) but a **~10 redraws/second cadence**: every tick spawned 8 `emacsclient` queries, ALL answered in ~10ms, and each of the 8 sentinels ran a FULL `daemonctl--redraw` — and each redraw re-ran `daemonctl--list-socket-paths` (socket-dir listing + connect probe per daemon + `list-system-processes` walk over /proc, ~100ms). So one second = 8 sentinels × (~100ms discovery + vertico full recompute + 2×`vertico--exhibit`) + the tick's own redraw ≈ 900ms of synchronous work per second, all deferred-quit territory. The session wasn't looping — it was saturated: redisplay never got a chance, C-g queued forever behind the next sentinel. (The trace also revealed a bug in the trace itself: sentinels were zeroing `daemonctl--debug-depth`, which would have disabled the redraw re-entrancy guard — depth is now maintained ONLY by the unwind-protected inc/dec in `--redraw`.)
+
+**The arithmetic of the fix:** with 8 daemons, per-second cost was ~9 redraws × ~100ms = ~0.9s of Lisp; discovery runs ONCE per tick now and redraws are I/O-free cache reads, so it's 1 discovery (~100ms) + ~9 cache-only redraws (~µs each). That's the structural fix; the guards (busy-flag on the timer, depth-guard on redraw) remain as belt-and-suspenders against true re-entrancy.
+
+Three structural changes (all in place):
+
+1. **`daemonctl--socket-cache`** — discovery (`daemonctl--list-socket-paths`) runs once per tick in `daemonctl--refresh-socket-cache`; `daemonctl--daemons` and `--query-lines-async` read `daemonctl--cached-socket-paths`. Cache cleared on `daemonctl--stop-live-refresh`, so new daemons appear within one tick.
+2. **Redraw is I/O-free by contract** — `--redraw` must only read `--line-cache` + `--socket-cache`. NEVER call `--list-socket-paths` (or anything doing connect probes / /proc walks) from a sentinel or redraw path.
+3. **Guards** — `daemonctl--refresh-busy` (re-entrant tick = no-op) and the `daemonctl--debug-depth` re-entrancy guard in `--redraw` (sentinel redraws also self-check depth before calling). Depth is never reset except at `daemonctl` entry and tick start.
+
+**Debugging this class of bug:** echo-area messages are dropped while a minibuffer is open and a hang makes *Messages* unreachable — trace to stderr via `daemonctl--dlog` / `external-debugging-output` (`emacs 2> daemonctl.log`), read the log after `kill`. Line format `%.3f d<N>`: time + nesting depth. Per-second cost accounting from the log cadence (count redraws/sec × their work) is how the saturation was identified — a pure re-entrancy bug shows d1+ nesting lines instead.
+
 ## The stale-socket campaign (2026-12-26 debugging session, do not regress)
-
-One session, five bugs found in sequence — each fix revealed the next; recorded here because every one of them is a recurring trap:
-
-1. **Stale sockets hung the prompt** — plain `emacsclient -s` on a dead socket spawns a new Emacs (see `-a false` above). Fixed with `-a false` on line-query and kill.
-2. **Sentinel hot loop** — with `-a false`, failed queries now return instantly, and the sentinel's unconditional re-fire became an infinite spawn loop. (Later generalized into the "sentinels never re-fire" rule above.)
-3. **`max-lisp-eval-dept` overflow** — the success-gated re-fire version: a LIVE daemon answers fast, so sentinel → re-query → fast answer → nested sentinel → … depth explosion. Final fix is structural: sentinels publish + redraw only.
-4. **`""` column after disconnect** — the hidden initial frame (v3 flaw above; v4 fixes it).
-5. **Frozen display despite fresh cache** — vertico's input-cache (above; `vertico--input` reset fixes it).
-
-Also: a stale `daemonctl.elc` (mtime 08:02) shadowed the fixed source (23:46) for one round — `load-prefer-newer t` compares mtimes so the newer .el SHOULD win, and `(symbol-file 'daemonctl--query-lines-async)` returning the `.el` + `(function-get fn 'byte-compile)` returning nil confirmed the source really was loaded; but `locate-library` reports the FIRST matching file regardless of mtimes and will always name the `.elc` — misleading for diagnosis. Deleted the `.elc` and `init.el` now uses a single source (`:load-path "~/daemonctl/"`, the `:vc` stanza removed — see stale-copy trap in Debugging).
-
 ## Attach flow and the "pure-GTK under X Window System" warning
 
 `daemonctl--attach` starts `emacsclient -n -c -s SOCKET` in the background (`call-process-shell-command`, fire-and-forget) with `process-environment` bound to `daemonctl--client-environment`.
