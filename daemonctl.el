@@ -1207,6 +1207,21 @@ to start one."
                       (define-key completion-list-mode-map (kbd "M-k") #'daemonctl--kill-from-completions)
                       ;; live refresh: timer alive only while this minibuffer exists
                       (add-hook 'minibuffer-exit-hook #'daemonctl--stop-live-refresh)
+                      ;; option A (2026-12-27): fire the first query
+                      ;; round IMMEDIATELY, not on the timer's first
+                      ;; tick 1s later.  The candidates shown at open
+                      ;; come from the line cache; on a fresh emacs it
+                      ;; is empty, so the columns (buffer/lineno/text)
+                      ;; appeared only after ~1s.  Spawning the queries
+                      ;; here is the same non-blocking machinery as the
+                      ;; tick -- spawning never blocks, sentinels
+                      ;; publish + redraw on their own -- it just starts
+                      ;; one round-trip earlier, so columns land on the
+                      ;; FIRST paint (emacsclient round-trip is tens of
+                      ;; ms).  The socket cache is warm already (built
+                      ;; for the candidate list above), so this is cheap.
+                      (daemonctl--refresh-socket-cache)
+                      (daemonctl--query-lines-async)
                       (daemonctl--start-live-refresh))
                   (completing-read
                    daemonctl-prompt
