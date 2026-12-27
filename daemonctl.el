@@ -2,6 +2,11 @@
 
 ;; Copyright (C) 2026 Aleksey Ganzha
 
+;; Silence daemonctl's own `(message "daemonctl: ...")' traces while
+;; a minibuffer is active: they spill into whatever prompt the user
+;; is answering (including daemonctl's own prompt) and are pure
+;; noise there.  All daemonctl messages still go to *Messages*.
+
 ;; Author: Aleksey Ganzha <aganzha@yandex.ru>
 ;; URL https://github.com/aganzha/daemonctl
 ;; Version: 0.1.1
@@ -364,6 +369,16 @@ See `daemonctl-restore-window-state'."
 (defvar daemonctl--alist nil
   "Alist of (display-string . socket-path).")
 
+(defun daemonctl--message (format &rest args)
+  "Like `message', but silent while a minibuffer window is active.
+daemonctl's debug traces spam the echo area and are lost anyway
+while a prompt (including daemonctl's own) sits in the
+minibuffer -- there they are pure noise, so they are dropped.
+Outside of a minibuffer the message goes through as usual and
+lands in *Messages*."
+  (unless (active-minibuffer-window)
+    (apply #'message format args)))
+
 (defun daemonctl--socket-p (file)
   "Return non-nil if FILE is a socket.
 Uses `file-socket-p' when available, falls back to inspecting
@@ -494,7 +509,7 @@ used as-is."
          (names (if daemons
                     (seq-filter (lambda (n) (member n daemons)) candidates)
                   candidates)))
-    (message "daemonctl: socket dir = %S; dir candidates = %S; daemons from ps = %S"
+    (daemonctl--message "daemonctl: socket dir = %S; dir candidates = %S; daemons from ps = %S"
              dir candidates daemons)
     (mapcar (lambda (name) (expand-file-name name dir)) names)))
 
@@ -729,7 +744,7 @@ a client of.  The display string is the daemon name plus the
 extra columns of `daemonctl-candidate-columns' (if any)."
   (let* ((sockets (daemonctl--list-socket-paths))
          (widths (daemonctl--column-widths sockets)))
-    (message "daemonctl: daemons=%S columns=%S widths=%S"
+    (daemonctl--message "daemonctl: daemons=%S columns=%S widths=%S"
              (mapcar #'file-name-nondirectory sockets)
              (length daemonctl-candidate-columns)
              widths)
@@ -843,8 +858,8 @@ static CANDS."
       (sit-for 0.25))
     (prog1 (daemonctl--socket-p socket)
       (if (daemonctl--socket-p socket)
-          (message "daemonctl: daemon %s is up" name)
-        (message "daemonctl: daemon %s did not come up in time (see *daemonctl*)"
+          (daemonctl--message "daemonctl: daemon %s is up" name)
+        (daemonctl--message "daemonctl: daemon %s did not come up in time (see *daemonctl*)"
                  name)))))
 
 (defun daemonctl-new-daemon ()
@@ -856,10 +871,10 @@ headless -- a pgtk daemon that inherits DISPLAY/WAYLAND_DISPLAY
 connects to GTK right away and dies when its first client frame
 fails."
   (interactive)
-  (message "daemonctl: new-daemon requested")
+  (daemonctl--message "daemonctl: new-daemon requested")
   (if (minibufferp)
       (progn
-        (message "daemonctl: exiting daemonctl minibuffer first")
+        (daemonctl--message "daemonctl: exiting daemonctl minibuffer first")
         ;; schedule BEFORE exiting: `exit-minibuffer' throws, so any
         ;; code after it in this command would never run.
         (run-at-time 0 nil #'daemonctl--new-daemon-at-top)
@@ -876,7 +891,7 @@ that inherits DISPLAY/WAYLAND_DISPLAY connects to GTK right away
 and dies when its first client frame fails."
   (let* ((name (string-trim (read-from-minibuffer "New emacs daemon name: ")))
          (existing (mapcar #'file-name-nondirectory (daemonctl--list-sockets))))
-    (message "daemonctl: new-daemon name=%S existing=%S" name existing)
+    (daemonctl--message "daemonctl: new-daemon name=%S existing=%S" name existing)
     (when (string-empty-p name)
       (user-error "Daemon name must not be empty"))
     ;; guard against junk sneaking in (e.g. a prefilled nested minibuffer):
@@ -951,11 +966,11 @@ to start one."
 	          (daemonctl-new-daemon)
 	        (user-error "No running emacs daemons found")))
     (setq daemonctl--alist daemons)
-    (message "daemonctl: candidates=%S" (mapcar #'car daemons))
+    (daemonctl--message "daemonctl: candidates=%S" (mapcar #'car daemons))
     (when-let ((choice
                 (minibuffer-with-setup-hook
                     (lambda ()
-                      (message "daemonctl: binding M-c (create) or M-n (new) / M-k (kill) in minibuffer")
+                      (daemonctl--message "daemonctl: binding M-c (create) or M-n (new) / M-k (kill) in minibuffer")
                       ;; `minibuffer-local-map' is the common ancestor:
                       ;; vertico-map (and mct, icomplete, ...) inherit
                       ;; from it, as does the default completion map.
@@ -975,14 +990,14 @@ to start one."
                    (daemonctl--completion-table (mapcar #'car daemons))
                    nil t nil
                    'daemonctl-history))))
-      (message "daemonctl: choice=%S" choice)
+      (daemonctl--message "daemonctl: choice=%S" choice)
       (when-let ((entry (assoc choice daemons)))
         ;; the display string may carry extra columns; the socket is
         ;; always in its `daemonctl--socket' text property
         (let ((socket (or (get-text-property 0 'daemonctl--socket choice)
                           (cdr entry))))
           (if (equal socket (daemonctl--current-socket))
-              (message "daemonctl: %s is the daemon this Emacs is already connected to; not attaching" (file-name-nondirectory socket))
+              (daemonctl--message "daemonctl: %s is the daemon this Emacs is already connected to; not attaching" (file-name-nondirectory socket))
             (daemonctl--attach socket)))))))
 
 (defun daemonctl--kill-from-minibuffer ()
@@ -991,13 +1006,13 @@ If the input is not an unambiguous daemon name, exit the
 completion minibuffer and ask explicitly which daemon to kill."
   (interactive)
   (let ((target (daemonctl--selected-candidate)))
-    (message "daemonctl: k pressed, selected candidate=%S" target)
+    (daemonctl--message "daemonctl: k pressed, selected candidate=%S" target)
     ;; schedule BEFORE exiting: `exit-minibuffer' throws, so any
     ;; code after it in this command would never run.
     (if target
         (run-at-time 0 nil #'daemonctl--kill-daemon target)
       ;; empty or ambiguous input: no target, nothing to kill
-      (message "daemonctl: no unambiguous daemon selected -- not killing anything"))
+      (daemonctl--message "daemonctl: no unambiguous daemon selected -- not killing anything"))
     ;; clear the input so finishing the minibuffer attaches nothing
     (delete-minibuffer-contents)
     (exit-minibuffer)))
@@ -1016,10 +1031,10 @@ nil -- the caller must ask, never guess."
          (exact (assoc input daemonctl--alist)))
     (cond
      (exact
-      (message "daemonctl: selection by input: %s" input)
+      (daemonctl--message "daemonctl: selection by input: %s" input)
       input)
      ((string-empty-p input)
-      (message "daemonctl: empty input -- checking highlighted candidate")
+      (daemonctl--message "daemonctl: empty input -- checking highlighted candidate")
       (daemonctl--candidate-at-point))
      (t
       (pcase-let* ((matches (mapcar #'car
@@ -1029,14 +1044,14 @@ nil -- the caller must ask, never guess."
                    (`(,single) matches))
         (cond
          (single
-          (message "daemonctl: unique prefix %S -> %s" input single)
+          (daemonctl--message "daemonctl: unique prefix %S -> %s" input single)
           single)
          (matches
-          (message "daemonctl: ambiguous prefix %S matches %S -- no selection"
+          (daemonctl--message "daemonctl: ambiguous prefix %S matches %S -- no selection"
                    input (car matches))
           nil)
          (t
-          (message "daemonctl: input %S matches nothing -- checking highlighted candidate" input)
+          (daemonctl--message "daemonctl: input %S matches nothing -- checking highlighted candidate" input)
           (daemonctl--candidate-at-point))))))))
 
 (defun daemonctl--candidate-at-point ()
@@ -1056,9 +1071,9 @@ nil -- never guess."
     (let ((cand (ignore-errors (vertico--candidate))))
       (if (assoc cand daemonctl--alist)
           (progn
-            (message "daemonctl: vertico highlighted candidate: %s" cand)
+            (daemonctl--message "daemonctl: vertico highlighted candidate: %s" cand)
             cand)
-        (message "daemonctl: vertico candidate %S is not a daemon" cand)
+        (daemonctl--message "daemonctl: vertico candidate %S is not a daemon" cand)
         nil)))
    ;; stock UI: highlight == point in the *Completions* buffer.
    (t
@@ -1071,14 +1086,14 @@ nil -- never guess."
                  (line-end-position))))))
       (cond
        ((not window)
-        (message "daemonctl: no *Completions* buffer displayed")
+        (daemonctl--message "daemonctl: no *Completions* buffer displayed")
         nil)
        ((and cand (not (string-empty-p cand))
              (assoc cand daemonctl--alist))
-        (message "daemonctl: highlighted candidate: %s" cand)
+        (daemonctl--message "daemonctl: highlighted candidate: %s" cand)
         cand)
        (t
-        (message "daemonctl: point is not on a daemon candidate")
+        (daemonctl--message "daemonctl: point is not on a daemon candidate")
         nil))))))
 
 (defun daemonctl--kill-from-completions ()
@@ -1092,10 +1107,10 @@ candidate, nothing is killed."
                    ;; base completion also propertizes candidates:
                    (get-text-property (point) 'completion--string)))
          (name (and cand (file-name-nondirectory cand))))
-    (message "daemonctl: k in completions buffer, candidate=%S" name)
+    (daemonctl--message "daemonctl: k in completions buffer, candidate=%S" name)
     (if (and name (assoc name daemonctl--alist))
         (daemonctl--kill-daemon name)
-      (message "daemonctl: point is not on a daemonctl candidate -- not killing anything"))))
+      (daemonctl--message "daemonctl: point is not on a daemonctl candidate -- not killing anything"))))
 
 (defconst daemonctl-kill-expression
   (concat "(progn"
@@ -1125,19 +1140,19 @@ TARGET is the display string of a `daemonctl' candidate; the
 corresponding daemon is told to kill itself.  Asks for
 confirmation first."
   (interactive "sDaemon to kill: ")
-  (message "daemonctl: kill-daemon target=%S alist=%S" target daemonctl--alist)
+  (daemonctl--message "daemonctl: kill-daemon target=%S alist=%S" target daemonctl--alist)
   (let ((socket (or (get-text-property 0 'daemonctl--socket target)
                     (cdr (assoc target daemonctl--alist))
                     (user-error "No such emacs daemon: %s" target))))
     (when (yes-or-no-p (format "Kill emacs daemon %s? " (file-name-nondirectory socket)))
-      (message "daemonctl: confirmed, sending quit to socket=%s" socket)
+      (daemonctl--message "daemonctl: confirmed, sending quit to socket=%s" socket)
       (start-process "daemonctl-kill" "*daemonctl*"
                      daemonctl-emacsclient
                      ;; -a false: don't fall back to spawning an editor
                      ;; if the socket is stale/dead.
                      "-a" "false"
                      "-s" socket "-e" daemonctl-kill-expression)
-      (message "daemonctl: asked daemon %s to quit"
+      (daemonctl--message "daemonctl: asked daemon %s to quit"
                (file-name-nondirectory socket)))))
 
 (provide 'daemonctl)
