@@ -1221,7 +1221,16 @@ confirmation first."
   (let ((socket (or (get-text-property 0 'daemonctl--socket target)
                     (cdr (assoc target daemonctl--alist))
                     (user-error "No such emacs daemon: %s" target))))
-    (when (yes-or-no-p (format "Kill emacs daemon %s? " (file-name-nondirectory socket)))
+    ;; resize-mini-windows t: the default `grow-only' never shrinks a
+    ;; non-empty minibuffer window.  This prompt runs from a timer
+    ;; RIGHT after `exit-minibuffer' closed the (possibly tall,
+    ;; candidate-list-sized) vertico minibuffer -- with grow-only the
+    ;; new 1-line question inherits that grown height and the window
+    ;; stays 6-7 lines tall with one line of content.  `t' resizes it
+    ;; exactly to fit the question.
+    (when (let ((resize-mini-windows t))
+            (yes-or-no-p
+             (format "Kill emacs daemon %s? " (file-name-nondirectory socket))))
       (daemonctl--message "daemonctl: confirmed, sending quit to socket=%s" socket)
       (start-process "daemonctl-kill" "*daemonctl*"
                      daemonctl-emacsclient
@@ -1229,8 +1238,16 @@ confirmation first."
                      ;; if the socket is stale/dead.
                      "-a" "false"
                      "-s" socket "-e" daemonctl-kill-expression)
-      (daemonctl--message "daemonctl: asked daemon %s to quit"
-               (file-name-nondirectory socket)))))
+      ;; NOTE: `resize-mini-windows' is back to the default here, and
+      ;; this final message is echoed while the minibuffer window
+      ;; still carries the vertico candidate-list height -- the user
+      ;; SEES the window balloon.  Echo the message while the
+      ;; minibuffer is FORCED to a single line instead: sit-for keeps
+      ;; it visible for 1 second, then the window collapses.
+      (let ((resize-mini-windows t))
+        (with-temp-message (format "daemonctl: asked daemon %s to quit"
+                                   (file-name-nondirectory socket))
+          (sit-for 1))))))
 
 (provide 'daemonctl)
 ;;; daemonctl.el ends here
