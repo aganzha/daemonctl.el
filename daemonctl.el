@@ -1214,14 +1214,51 @@ to start one."
                    nil t nil
                    'daemonctl-history))))
       (daemonctl--message "daemonctl: choice=%S" choice)
-      (when-let ((entry (assoc choice daemons)))
-        ;; the display string may carry extra columns; the socket is
-        ;; always in its `daemonctl--socket' text property
-        (let ((socket (or (get-text-property 0 'daemonctl--socket choice)
-                          (cdr entry))))
-          (if (equal socket (daemonctl--current-socket))
-              (daemonctl--message "daemonctl: %s is the daemon this Emacs is already connected to; not attaching" (file-name-nondirectory socket))
-            (daemonctl--attach socket)))))))
+      ;; Resolve the socket.  GOTCHA: display strings CHANGE while the
+      ;; prompt is open (the live column fills in once the line cache
+      ;; warms up), and the completion machinery strips text
+      ;; properties from what it returns -- so `assoc' against the
+      ;; alist built at open time fails on FIRST open of a fresh
+      ;; emacs (cache empty then: candidates had no columns; the
+      ;; returned choice has them).  The daemon NAME (first token of
+      ;; the display string) is the only stable identity -- resolve
+      ;; through it.
+      (when-let ((socket (daemonctl--resolve-socket choice)))
+        (if (equal socket (daemonctl--current-socket))
+            (daemonctl--message "daemonctl: %s is the daemon this Emacs is already connected to; not attaching" (file-name-nondirectory socket))
+          (daemonctl--attach socket))))))
+
+(defun daemonctl--resolve-socket (choice)
+  "Resolve the CHOICE string from `completing-read' to a socket path.
+Order: exact alist match (fast path), the `daemonctl--socket'
+text property (when the UI preserves it), then the daemon name --
+the first whitespace-delimited token of the display string,
+matched against the socket basenames in `daemonctl--alist'.
+A daemon name IS the socket name (there is no rename), so the
+name is unambiguous -- but only exact matches are taken, never a
+prefix guess."
+  (or
+   ;; exact display string as built at prompt open
+   (cdr (assoc choice daemonctl--alist))
+   ;; the UI kept the property (some paths do)
+   (get-text-property 0 'daemonctl--socket choice)
+   ;; name token -> socket basename.  GOTCHA: the candidate line's
+   ;; segments are separated by what LOOKS like spaces but is partly
+   ;; NO-BREAK SPACE (U+00A0, from `truncate-string-to-width' padding
+   ;; after propertized segments) -- \\s- does NOT match U+00A0 in
+   ;; Emacs syntax tables, so \\`\\s-*\\([^\\s-]+\\) captured the WHOLE
+   ;; line.  Use an explicit char class instead.
+   (let* ((name (and (stringp choice)
+                     (string-match "[^[:space:][:cntrl:]]+" choice)
+                     (match-string 0 choice)))
+          (entry (and name
+                      (seq-find (lambda (e)
+                                  (equal (file-name-nondirectory (cdr e))
+                                         name))
+                                daemonctl--alist))))
+     (when entry
+       (daemonctl--message "daemonctl: resolved choice by name %S -> %s" name (cdr entry)))
+     (cdr entry))))
 
 (defun daemonctl--kill-from-minibuffer ()
   "Kill the daemon selected by the minibuffer input.
