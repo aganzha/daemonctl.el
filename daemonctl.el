@@ -529,14 +529,17 @@ by two spaces, aligned in columns across all candidates."
 
 (defun daemonctl-server-status ()
   "Server side (runs IN the daemon): status payload for the list column.
-First 80 chars of the current line of the buffer displayed in the
-daemon's newest client frame.
+Returns the cons (BUFFER-NAME . CURRENT-LINE): the name of the
+buffer displayed in the daemon's newest client frame, and the
+first 80 chars of its current line.
 
 The query itself is ALWAYS just one call of this function
 (`daemonctl--line-query-string'); the wire protocol is frozen
-here.  When the payload grows (e.g. a task/gptel status struct),
-extend THIS function's return value and do any formatting on the
-CALLER side -- the query string never changes.
+here.  The form travels as its PRINTED REPRESENTATION over
+`emacsclient -e' and is `read' back by the caller, so any
+self-printing Lisp object works: extend THIS function's return
+value freely and do any formatting on the CALLER side -- the
+query string never changes.
 
 v3 lookup rationale: the daemon's own `current-buffer' is NOT
 what a client frame showed (frame-local state that dies with the
@@ -568,9 +571,10 @@ daemon is frameless (between clients)."
                      (buffer-list))
                     (current-buffer)))))
     (with-current-buffer buf
-      (buffer-substring-no-properties
-       (line-beginning-position)
-       (min (line-end-position) (+ (line-beginning-position) 80))))))
+      (cons (buffer-name)
+            (buffer-substring-no-properties
+             (line-beginning-position)
+             (min (line-end-position) (+ (line-beginning-position) 80)))))))
 
 (defconst daemonctl--line-query-string
   "(daemonctl-server-status)"
@@ -581,7 +585,7 @@ daemonctl.el loaded -- an explicit invariant of this package
 init, and `daemonctl--setup-frame-buffer'/kill hooks assume it
 too).  If a queried daemon lacks the function (foreign daemon),
 the query fails, the sentinel drops the cache entry and the
-column shows \"\" -- same graceful degradation as before.
+column is empty -- same graceful degradation as before.
 
 Earlier revisions sent a hand-printed copy of the whole query
 sexp (`daemonctl--current-line-query-string'), which had to be
@@ -590,10 +594,14 @@ reintroduce an embedded Lisp-in-string: extend
 `daemonctl-server-status' instead.")
 
 (defvar daemonctl--line-cache (make-hash-table :test 'equal)
-  "Socket path -> last known current-line string.
-Filled asynchronously by `daemonctl--query-lines-async'; read by
+  "Socket path -> last known (BUFFER-NAME . CURRENT-LINE) payload.
+Filled asynchronously by `daemonctl--query-lines-async' (which
+`read's the printed Lisp form back); consumed by
 `daemonctl--column-current-line', so candidate building NEVER
-blocks on a daemon round-trip.")
+blocks on a daemon round-trip.  Anything that fails to `read' or
+doesn't match the (string . string) shape (a bare line string
+from an older daemon, an emacsclient error, ...) is dropped, not
+cached.")
 
 (defvar daemonctl--line-procs (make-hash-table :test 'equal)
   "Socket path -> live `emacsclient -e' query process, or nil.
@@ -647,10 +655,21 @@ waits on a daemon and C-g / ESC ESC ESC always work instantly."
                  ;; cache the answer only when the query actually
                  ;; SUCCEEDED: on failure (stale socket) the output
                  ;; buffer holds an emacsclient error message, and the
-                 ;; exit status is non-zero -- drop any cached line
+                 ;; exit status is non-zero -- drop any cached entry
                  ;; instead of poisoning the column with it.
+                 ;; The payload is the printed representation of the
+                 ;; server's Lisp form (BUFFER-NAME . CURRENT-LINE);
+                 ;; `read' it back.  Garbage (or an old daemon's bare
+                 ;; line string) fails the shape test and is dropped.
                  (if (and (zerop (process-exit-status proc)) text)
-                     (puthash socket text daemonctl--line-cache)
+                     (condition-case nil
+                         (let ((payload (read text)))
+                           (if (and (consp payload)
+                                    (stringp (car payload))
+                                    (stringp (cdr payload)))
+                               (puthash socket payload daemonctl--line-cache)
+                             (remhash socket daemonctl--line-cache)))
+                       (error (remhash socket daemonctl--line-cache)))
                    (remhash socket daemonctl--line-cache)))
                (when (buffer-live-p (process-buffer proc))
                  (kill-buffer (process-buffer proc)))
@@ -703,11 +722,30 @@ and from a sentinel/timer the current buffer is arbitrary."
         ;; stock UI: re-render the *Completions* buffer in place
         (ignore-errors (minibuffer-completion-help)))))))
 
+(defcustom daemonctl-line-buffer-name-width 24
+  "Width of the buffer-name part of the current-line column.
+The buffer name is padded/truncated to this width before the
+line text follows.  Raise it if you use long buffer names."
+  :type 'natnum
+  :group 'daemonctl)
+
 (defun daemonctl--column-current-line (socket)
-  "Cached current line of daemon SOCKET's MRU file buffer.
-Updated asynchronously by `daemonctl--query-lines-async'; reads
-only the cache, never blocks.  Unknown socket yields \"\"."
-  (or (gethash socket daemonctl--line-cache) ""))
+  "Cached buffer name + current line of daemon SOCKET, formatted.
+The buffer name is propertized with `font-lock-keyword-face' and
+padded to `daemonctl-line-buffer-name-width'; the current line
+follows it.  Updated asynchronously by
+`daemonctl--query-lines-async'; reads only the cache, never
+blocks.  Unknown socket (no answer yet) yields nil and the
+whole column is skipped."
+  (let ((entry (gethash socket daemonctl--line-cache)))
+    (when (and (consp entry) (stringp (car entry)))
+      (concat
+       (propertize
+        (truncate-string-to-width (car entry)
+                                  daemonctl-line-buffer-name-width 0 ?\s)
+        'face 'font-lock-keyword-face)
+       " "
+       (cdr entry)))))
 
 (defun daemonctl--column-widths (sockets)
   "Return per-column max widths for SOCKETS' `daemonctl-candidate-columns'."
