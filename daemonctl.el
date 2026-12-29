@@ -1447,5 +1447,467 @@ confirmation first."
                                    (file-name-nondirectory socket))
           (sit-for 1))))))
 
+;;; ---------------------------------------------------------------
+;;; Face-height guard: a non-positive :height kills every client frame
+;;; ---------------------------------------------------------------
+
+;; A face whose :height is zero (or negative) cannot be realised: Emacs
+;; signals "Face height does not produce a positive integer: 0.0".
+;; Realisation happens WHILE a frame is being built, so such a spec makes
+;; EVERY client frame abort -- and `emacsclient -c' reports nothing about
+;; it (with -n it does not even ask), so the daemon looks dead while
+;; `emacsclient -e' still answers normally.  Observed in the wild
+;; (2026-12-28/29): the builtin `custom-visibility' face was left with
+;; `:height 0.0' and every `emacsclient -c' silently produced no window.
+;;
+;; Asking a daemon for a frame is exactly what this package does, so the
+;; repair lives here rather than in the user's init: heal every broken
+;; stored spec BEFORE the frame is built (`before-make-frame-hook' runs
+;; inside `make-frame', before face realisation -- `server-after-make-frame-hook'
+;; is useless here, it fires only once the frame already exists).
+;;
+;; NEVER re-apply a spec: `face-spec-set' applies the spec and stores it
+;; AFTERWARDS, so with a broken :height live the apply is exactly what
+;; signals and the broken spec stays behind.  Writing the stored
+;; properties directly is the only safe repair.
+;;
+;; Repair policy: a known stock height (`daemonctl--stock-face-heights',
+;; read off stock Emacs 30.2) is restored; otherwise the broken :height
+;; is DROPPED rather than invented -- the attribute then falls back to
+;; the inherited/unspecified value, which is what a face without a
+;; :height means anyway.
+
+(defcustom daemonctl-heal-face-heights t
+  "When non-nil, repair face specs whose :height is zero or negative.
+A non-positive :height aborts frame creation (the face cannot be
+realised), which is fatal in a daemon: every `emacsclient -c'
+silently fails to produce a frame while `emacsclient -e' keeps
+working, so the daemon looks dead.  With this option set the
+broken specs are healed before a frame is built, after every
+`load', at init, and on an idle timer.  See `daemonctl-doctor' for
+an on-demand check of a running daemon."
+  :type 'boolean
+  :group 'daemonctl)
+
+(defcustom daemonctl-attach-verify t
+  "When non-nil, check that a request for a frame actually produced one.
+A client can connect successfully and still fail to build the
+frame -- poisoned face specs, no display, the pure-GTK-under-X11
+dialog -- and it then prints NOTHING, so `daemonctl--attach' looks
+like it did nothing at all.  With this option set the daemon's GUI
+frame count is sampled before the request and re-checked
+`daemonctl-attach-verify-delay' seconds later; an unchanged count
+is reported in the echo area with a pointer to `daemonctl-doctor'.
+The check is asynchronous end to end, so a wedged daemon never
+blocks this Emacs."
+  :type 'boolean
+  :group 'daemonctl)
+
+(defcustom daemonctl-attach-verify-delay 3
+  "Seconds to wait before checking that a client frame appeared."
+  :type 'natnum
+  :group 'daemonctl)
+
+(defconst daemonctl--stock-face-heights '((custom-visibility . 0.8))
+  "Broken faces whose stock :height is known, as (FACE . HEIGHT).
+`custom-visibility' is ((t :height 0.8 :inherit link)) in stock Emacs.")
+
+(defconst daemonctl--face-spec-properties
+  '(face-defface-spec saved-face customized-face)
+  "Symbol properties that hold a stored defface-style spec.
+`theme-face' is handled separately: it maps a theme to a spec.")
+
+(defvar daemonctl--face-heal-timer nil
+  "Idle timer running `daemonctl-heal-face-heights', or nil.")
+
+(defvar daemonctl--face-heal-count 0
+  "How many face specs this session has repaired.")
+
+(defvar daemonctl--face-heal-log nil
+  "Recently repaired faces, newest first (capped).")
+
+(defun daemonctl--face-plist-fix-height (face plist)
+  "Return PLIST with a non-positive :height repaired.
+The stock value from `daemonctl--stock-face-heights' replaces it
+when known, otherwise the :height attribute is dropped.  Positive
+values, and plists without a :height, come back unchanged."
+  (let ((height (plist-get plist :height))
+        (stock (cdr (assq face daemonctl--stock-face-heights)))
+        (out nil))
+    (if (not (and (numberp height) (<= height 0)))
+        plist
+      (while plist
+        (unless (eq (car plist) :height)
+          (push (car plist) out)
+          (push (cadr plist) out))
+        (setq plist (cddr plist)))
+      (setq plist (nreverse out))
+      (when (and stock (zerop (% (length plist) 2)))
+        (setq plist (append plist (list :height stock))))
+      plist)))
+
+(defun daemonctl--face-attrs-fix (face attrs)
+  "Return ATTRS with every non-positive height repaired.
+ATTRS is either a plist or (inside a defface spec) a list of plists."
+  (cond
+   ((null attrs) attrs)
+   ((keywordp (car attrs)) (daemonctl--face-plist-fix-height face attrs))
+   (t (mapcar (lambda (a)
+                (if (and (consp a) (keywordp (car a)))
+                    (daemonctl--face-plist-fix-height face a)
+                  a))
+              attrs))))
+
+(defun daemonctl--face-attrs-bad-p (attrs)
+  "Return non-nil when ATTRS carries a non-positive :height."
+  (catch 'bad
+    (cond
+     ((null attrs) nil)
+     ((keywordp (car attrs))
+      (let ((h (plist-get attrs :height)))
+        (when (and (numberp h) (<= h 0)) (throw 'bad t))))
+     (t (dolist (a attrs)
+          (when (daemonctl--face-attrs-bad-p a) (throw 'bad t)))))
+    nil))
+
+(defun daemonctl--face-spec-broken-p (spec)
+  "Return non-nil when the defface-style SPEC carries a non-positive :height."
+  (catch 'bad
+    (dolist (entry spec)
+      (when (daemonctl--face-attrs-bad-p (cdr entry)) (throw 'bad t)))
+    nil))
+
+(defun daemonctl--face-spec-fix (face spec)
+  "Return SPEC with every non-positive :height repaired."
+  (mapcar (lambda (entry)
+            (cons (car entry) (daemonctl--face-attrs-fix face (cdr entry))))
+          spec))
+
+(defun daemonctl--face-heal-one (face)
+  "Repair every stored spec of FACE that carries a non-positive :height.
+Returns the list of repaired places (property names), or nil when
+FACE is healthy.  Only stored specs are rewritten -- nothing is
+re-applied, see the note above."
+  (let ((fixed nil))
+    (dolist (prop daemonctl--face-spec-properties)
+      (let ((spec (get face prop)))
+        (when (and spec (daemonctl--face-spec-broken-p spec))
+          (put face prop (daemonctl--face-spec-fix face spec))
+          (push prop fixed))))
+    ;; a theme stores its own spec per theme: ((THEME . SPEC) ...)
+    (let ((themes (get face 'theme-face)))
+      (when (consp themes)
+        (let ((new (mapcar (lambda (cell)
+                             (if (and (cdr cell)
+                                      (daemonctl--face-spec-broken-p (cdr cell)))
+                                 (progn
+                                   (push 'theme-face fixed)
+                                   (cons (car cell)
+                                         (daemonctl--face-spec-fix face (cdr cell))))
+                               cell))
+                           themes)))
+          (unless (equal new themes)
+            (put face 'theme-face new)))))
+    fixed))
+
+(defun daemonctl-heal-face-heights (&rest _args)
+  "Repair every face spec stored with a non-positive :height.
+Searches all faces and every stored spec of each (defface, saved,
+customized and per-theme).  Returns the list of repaired faces.
+
+Accepts and ignores any ARGS: this runs from `after-load-functions',
+which calls its functions with the name of the file just loaded --
+a zero-arg function there would abort the load with \"Wrong number
+of arguments\"."
+  (let ((healed nil))
+    (dolist (face (face-list))
+      (when (daemonctl--face-heal-one face)
+        (push face healed)))
+    (when healed
+      (setq daemonctl--face-heal-count
+            (+ daemonctl--face-heal-count (length healed))
+            daemonctl--face-heal-log
+            (seq-take (append healed daemonctl--face-heal-log) 20))
+      (daemonctl--message "daemonctl: healed %d broken face spec(s): %S"
+                          (length healed) healed))
+    healed))
+
+(defun daemonctl-broken-faces ()
+  "Return the faces of this Emacs whose stored spec has a non-positive :height.
+Read-only, prompt-free: safe to evaluate over `emacsclient -e'."
+  (seq-filter
+   (lambda (face)
+     (let ((broken nil))
+       (dolist (prop daemonctl--face-spec-properties)
+         (let ((spec (get face prop)))
+           (when (and spec (daemonctl--face-spec-broken-p spec))
+             (setq broken t))))
+       (let ((themes (get face 'theme-face)))
+         (when (consp themes)
+           (dolist (cell themes)
+             (when (and (cdr cell)
+                        (daemonctl--face-spec-broken-p (cdr cell)))
+               (setq broken t)))))
+       broken))
+   (face-list)))
+
+(defun daemonctl--face-poison-watch (orig face &rest args)
+  "Log a backtrace when ORIG leaves FACE's stored spec broken.
+ORIG is `face-spec-set' or `custom-declare-face'; ARGS are its
+arguments.  Installed only when `daemonctl-debug' is non-nil: it
+names the code that writes the broken spec, which is the one thing
+the guard itself cannot tell you."
+  (prog1 (apply orig face args)
+    (dolist (prop daemonctl--face-spec-properties)
+      (let ((spec (get face prop)))
+        (when (and spec (daemonctl--face-spec-broken-p spec))
+          (daemonctl--message "daemonctl: POISONED STORE of %s %s by %S %S\n%s"
+                              face prop orig args
+                              (ignore-errors (backtrace-to-string 40))))))))
+
+(defun daemonctl--face-guard-enable ()
+  "Install the face-height guard, once per session."
+  (when daemonctl-heal-face-heights
+    (daemonctl-heal-face-heights)
+    ;; the important one: runs inside `make-frame', before realisation
+    (add-hook 'before-make-frame-hook #'daemonctl-heal-face-heights)
+    (add-hook 'after-load-functions #'daemonctl-heal-face-heights)
+    (add-hook 'after-init-hook #'daemonctl-heal-face-heights)
+    (add-hook 'server-after-make-frame-hook #'daemonctl-heal-face-heights)
+    (unless daemonctl--face-heal-timer
+      (setq daemonctl--face-heal-timer
+            (run-with-idle-timer 10 t #'daemonctl-heal-face-heights)))
+    (when daemonctl-debug
+      (dolist (fn '(face-spec-set custom-declare-face))
+        (unless (advice-member-p #'daemonctl--face-poison-watch fn)
+          (advice-add fn :around #'daemonctl--face-poison-watch))))))
+
+;;; ---------------------------------------------------------------
+;;; Health probe, post-attach verification, doctor
+;;; ---------------------------------------------------------------
+
+(defun daemonctl--gui-frames ()
+  "Return this instance's live GUI frames.
+The daemon's hidden initial frame is a termcap frame: `framep'
+returns t for it and never for a real (x/pgtk/...) frame."
+  (seq-filter (lambda (f)
+                (and (frame-live-p f) (not (eq (framep f) t))))
+              (frame-list)))
+
+(defun daemonctl-health ()
+  "Report this instance's frame and face health, as a plist.
+Runs INSIDE the daemon; the frozen query is
+`daemonctl--health-query-string'.  Every field is computed without
+a subprocess, prompt or frame creation -- a daemon reached over
+`emacsclient -e' has no frame to answer a prompt in, so asking one
+question there would hang it forever."
+  (list :version emacs-version
+        :daemon (and (daemonp) t)
+        :server-name (and (boundp 'server-name) server-name)
+        :gui-frames (length (daemonctl--gui-frames))
+        :client-frames (length (seq-filter
+                                (lambda (f) (frame-parameter f 'client))
+                                (frame-list)))
+        :broken-faces (daemonctl-broken-faces)
+        :healed daemonctl--face-heal-count
+        :display (getenv "DISPLAY")
+        :wayland (getenv "WAYLAND_DISPLAY")))
+
+(defconst daemonctl--health-query-string "(daemonctl-health)"
+  "Frozen wire protocol of the health probe.
+Same rule as `daemonctl--line-query-string': it is ONE call of a
+self-printing function, extend `daemonctl-health' rather than
+editing this string.")
+
+(defun daemonctl--read-form (text)
+  "Read the printed Lisp form in TEXT; nil when it does not parse."
+  (when (and text (not (string-empty-p text)))
+    (ignore-errors (car (read-from-string text)))))
+
+(defun daemonctl--async-call (socket expr callback)
+  "Evaluate EXPR in the daemon at SOCKET, asynchronously.
+CALLBACK is called with (OK . TEXT): OK is non-nil when the
+emacsclient process exited 0, TEXT is its trimmed output.
+
+`-a false' is MANDATORY: without it emacsclient falls back to
+starting a NEW editor when the socket is stale, and blocks forever.
+Nothing here blocks this Emacs, so a wedged daemon cannot hang it."
+  (let* ((buffer (generate-new-buffer " *daemonctl-async*"))
+         (proc (start-process "daemonctl-async" buffer
+                              daemonctl-emacsclient
+                              "-a" "false" "-s" socket "-e" expr)))
+    (set-process-sentinel
+     proc
+     (lambda (p _event)
+       (when (memq (process-status p) '(exit signal))
+         (let ((text (and (buffer-live-p (process-buffer p))
+                          (with-current-buffer (process-buffer p)
+                            (string-trim (buffer-string)))))
+               (ok (and (zerop (process-exit-status p)) t)))
+           (when (buffer-live-p (process-buffer p))
+             (kill-buffer (process-buffer p)))
+           (funcall callback (cons ok text))))))
+    proc))
+
+(defun daemonctl--health-of (text)
+  "Return the health plist in TEXT, or nil when it is not one."
+  (let ((form (daemonctl--read-form text)))
+    (and (listp form)
+         (plist-member form :gui-frames)
+         form)))
+
+(defun daemonctl--spawn-client (socket)
+  "Request a new client frame from the daemon at SOCKET.
+Fire-and-forget: `-n' never reads the server's reply, so a failure
+here is silent by design -- `daemonctl--attach' verifies instead."
+  (let ((process-environment (daemonctl--client-environment)))
+    (call-process-shell-command
+     (format "%s -n -c -s %s &"
+             (shell-quote-argument daemonctl-emacsclient)
+             (shell-quote-argument socket))
+     nil 0)))
+
+(defun daemonctl--attach (socket)
+  "Start an external emacsclient for the daemon listening on SOCKET.
+Runs with `daemonctl--client-environment', so the frame it asks
+the daemon for is created on the session's real (Wayland) display.
+With `daemonctl-attach-verify' the daemon's GUI frame count is
+sampled first and checked again afterwards: a client that connects
+but fails to build a frame prints nothing at all, so an unchanged
+count is the only symptom there is -- see `daemonctl--verify-attach'."
+  (if (not daemonctl-attach-verify)
+      (daemonctl--spawn-client socket)
+    (daemonctl--async-call
+     socket daemonctl--health-query-string
+     (lambda (result)
+       (let* ((health (and (car result) (daemonctl--health-of (cdr result))))
+              (before (plist-get health :gui-frames)))
+         (daemonctl--spawn-client socket)
+         (when (integerp before)
+           (run-with-timer daemonctl-attach-verify-delay nil
+                           #'daemonctl--verify-attach socket before))))))
+  socket)
+
+(defun daemonctl--verify-attach (socket before)
+  "Check that SOCKET built a new GUI frame since the count BEFORE.
+Silent when it did.  Otherwise report what the daemon says about
+itself -- a frame that never appears leaves no other trace."
+  (daemonctl--async-call
+   socket daemonctl--health-query-string
+   (lambda (result)
+     (let* ((health (and (car result) (daemonctl--health-of (cdr result))))
+            (now (plist-get health :gui-frames)))
+       (cond
+        ((not (integerp now)) nil)     ; cannot tell, say nothing
+        ((> now before) nil)           ; the frame appeared: all good
+        ((plist-get health :broken-faces)
+         (daemonctl--message
+          "daemonctl: no new frame from %s -- broken face spec(s) %S; run M-x daemonctl-doctor"
+          (file-name-nondirectory socket)
+          (plist-get health :broken-faces)))
+        (t
+         (daemonctl--message
+          "daemonctl: no new frame from %s (%s) -- run M-x daemonctl-doctor"
+          (file-name-nondirectory socket)
+          (or (plist-get health :display) "no display"))))))))
+
+(defun daemonctl--read-daemon-socket ()
+  "Prompt for one of the running daemons; return its socket path."
+  (let* ((sockets (daemonctl--list-socket-paths))
+         (names (mapcar #'file-name-nondirectory sockets))
+         (current (daemonctl--current-socket))
+         (choice (completing-read "Daemon to inspect: " names nil t
+                                  (and current
+                                       (file-name-nondirectory current)))))
+    (or (seq-find (lambda (s)
+                    (equal (file-name-nondirectory s) choice))
+                  sockets)
+        (expand-file-name choice (daemonctl--socket-dir)))))
+
+(defun daemonctl--doctor-report (socket health text)
+  "Show what SOCKET says about itself: HEALTH (a plist) or raw TEXT."
+  (with-current-buffer (get-buffer-create "*daemonctl-doctor*")
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert (format "daemon:   %s\n" (file-name-nondirectory socket)))
+      (insert (format "socket:   %s\n" socket))
+      (insert (format "live:     %s\n"
+                      (if (daemonctl--socket-live-p socket) "yes" "NO")))
+      (if (not health)
+        (insert "\ndaemon did not answer the health probe.  Either daemonctl.el\n"
+                "is not loaded there (foreign daemon, or its init failed) or the\n"
+                "daemon is wedged.  Raw output:\n\n"
+                (or text "(empty)"))
+        (insert "\n")
+        (dolist (cell (list (cons "emacs" ":version")
+                            (cons "daemon" ":daemon")
+                            (cons "server" ":server-name")
+                            (cons "gui frames" ":gui-frames")
+                            (cons "client frames" ":client-frames")
+                            (cons "faces healed" ":healed")
+                            (cons "DISPLAY" ":display")
+                            (cons "WAYLAND_DISPLAY" ":wayland")))
+          (insert (format "%-16s %S\n"
+                          (car cell)
+                          (plist-get health (intern (cdr cell))))))
+        (let ((broken (plist-get health :broken-faces)))
+          (insert (format "%-16s %s\n" "broken faces"
+                          (if broken
+                              (format "YES: %S" broken)
+                            "none"))))
+        (insert (format "%-16s %s\n" "attach verify"
+                        (if daemonctl-attach-verify "on" "off")))
+        (unless (plist-get health :daemon)
+          (insert "\nNOTE: that Emacs is not running as a daemon, so\n"
+                  "`emacsclient -c' has nothing to connect to.\n"))
+        (when (plist-get health :broken-faces)
+          (insert "\nA non-positive face :height aborts every frame that\n"
+                  "tries to realise that face, and the client reports nothing.\n"
+                  "Answer YES to repair the stored specs in that daemon.\n"))))
+    (goto-char (point-min))
+    (display-buffer (current-buffer))))
+
+(defun daemonctl--doctor-offer-heal (socket health)
+  "Offer to repair the broken face specs HEALTH reports in SOCKET."
+  (let ((broken (plist-get health :broken-faces)))
+    (when (and broken
+               (yes-or-no-p (format "Repair %d broken face spec(s) in %s? "
+                                    (length broken)
+                                    (file-name-nondirectory socket))))
+      (daemonctl--async-call
+       socket "(daemonctl-heal-face-heights)"
+       (lambda (result)
+         (if (car result)
+             (progn
+               (daemonctl--message "daemonctl: %s healed: %s"
+                                   (file-name-nondirectory socket)
+                                   (cdr result))
+               (when (yes-or-no-p "Open a frame now? ")
+                 (daemonctl--attach socket)))
+           (daemonctl--message "daemonctl: heal failed: %s" (cdr result))))))))
+
+;;;###autoload
+(defun daemonctl-doctor (socket)
+  "Inspect a daemon and offer to repair whatever blocks its frames.
+Asks SOCKET (a daemon socket path) for its health over
+`emacsclient -e', shows the answer in `*daemonctl-doctor*' and, when
+broken face specs are found, offers to heal them and to retry the
+attach.  Run this after `daemonctl' appeared to do nothing: a client
+that connects but cannot build a frame prints no error anywhere."
+  (interactive (list (daemonctl--read-daemon-socket)))
+  (daemonctl--async-call
+   socket daemonctl--health-query-string
+   (lambda (result)
+     (let* ((health (and (car result) (daemonctl--health-of (cdr result))))
+            (text (cdr result)))
+       (daemonctl--doctor-report socket health text)
+       (when health
+         (daemonctl--doctor-offer-heal socket health)))))
+  socket)
+
+;; install the guard in this instance (a daemon that loads daemonctl is
+;; the one whose frames the guard has to protect)
+(daemonctl--face-guard-enable)
+
 (provide 'daemonctl)
 ;;; daemonctl.el ends here
