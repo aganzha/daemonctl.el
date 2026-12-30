@@ -353,8 +353,7 @@ See `daemonctl-restore-window-state'."
     (add-to-list 'mode-line-misc-info
                  '(:eval (daemonctl--socket-indicator))
                  'append))
-  (dolist (f (frame-list))
-    (force-mode-line-update t)))
+  (force-mode-line-update t))
 
 (defun daemonctl--enable-mode-line ()
   "Install the mode-line hook once the server may be running."
@@ -377,7 +376,9 @@ the interesting events (sentinels, timer ticks) fire while the
 minibuffer is open, where echo-area messages are dropped.  Off by
 default: the trace fires many times per second while a prompt is
 open.  This is how the live-refresh hang was diagnosed -- see
-ARCHITECTURE.md, \"The live-refresh hang\".")
+ARCHITECTURE.md, \"The live-refresh hang\"."
+  :type 'boolean
+  :group 'daemonctl)
 
 (defvar daemonctl--debug-depth 0
   "Current synchronous nesting depth of traced daemonctl calls.
@@ -474,7 +475,18 @@ A successful probe connection is closed right away."
                         :buffer nil
                         :family 'local
                         :service file
-                        :no-query t)))
+                        ;; GOTCHA: the keyword is `:noquery', NOT
+                        ;; `:no-query'.  `make-network-process' SILENTLY
+                        ;; IGNORES unknown keywords (verified on Emacs
+                        ;; 30.2: a bogus keyword still connects), so the
+                        ;; typo never signalled -- it just left the probe
+                        ;; with the default `query-on-exit'.  The probe is
+                        ;; deleted immediately below, and `delete-process'
+                        ;; on a query-on-exit process ASKS first: a prompt
+                        ;; inside `emacsclient -e' deadlocks a daemon (see
+                        ;; ARCHITECTURE.md, "Headless prompts = deadlock").
+                        ;; Only the byte-compiler noticed the typo.
+                        :noquery t)))
              ;; connect succeeded: a live server is listening
              (delete-process proc)
              t)
@@ -764,63 +776,98 @@ and from a sentinel/timer the current buffer is arbitrary."
   (setq daemonctl--alist (daemonctl--daemons)
         daemonctl--live-cands (mapcar #'car daemonctl--alist))
   (when-let ((mb (active-minibuffer-window)))
-    (with-current-buffer (window-buffer mb)
-      (cond
-       ((fboundp 'vertico--exhibit)
-        ;; GOTCHA: vertico CACHES the candidate list.  `vertico--exhibit'
-        ;; re-renders, but only RE-QUERIES the completion table when the
-        ;; minibuffer INPUT changed; with a frozen input the display
-        ;; keeps the stale candidates forever -- the cache gets fresh
-        ;; answers but the list never repaints (this is exactly the
-        ;; "first open stale, second open correct" bug: the next
-        ;; `daemonctl' call rebuilds from the now-fresh cache).
-        ;; Reset `vertico--input' to force a full recompute, then
-        ;; restore the highlighted candidate if it still exists.
-        ;;
-        ;; GOTCHA #2 (with vertico-count < candidate count): vertico
-        ;; renders only a WINDOW of the candidate list and tracks the
-        ;; visible range in `vertico--start'.  A full recompute with
-        ;; changed display strings (live-refresh, once per tick)
-        ;; resets that window to the top -- yanking the user's
-        ;; scrolled viewport once per second.  So: remember
-        ;; `vertico--start' across the recompute and re-apply it,
-        ;; clamped so it can't point past the (possibly shrunken)
-        ;; candidate list.  If the highlighted candidate fell outside
-        ;; the restored viewport, vertico re-scrolls around it anyway
-        ;; (its own display logic follows `vertico--index').
-        ;;
-        ;; SYNC-NOTE: `vertico--exhibit' calls the completion table,
-        ;; which is `daemonctl--completion-table' -- DAEMONCTL CODE.
-        ;; Anything re-entrant here (a sentinel firing under exhibit's
-        ;; sit-for, a hook) hits the re-entrancy guard above and is
-        ;; dropped instead of recursing.
-        (ignore-errors
-          (setq daemonctl--debug-depth (1+ daemonctl--debug-depth))
-          (let* ((selected (and (fboundp 'vertico--candidate)
-                                (ignore-errors (vertico--candidate))))
-                 ;; visible window start BEFORE the recompute
-                 (start (and (boundp 'vertico--start)
-                             (numberp vertico--start)
-                             vertico--start)))
-            (unwind-protect
-                (progn
-                  (setq vertico--input nil)
-                  (vertico--exhibit)
-                  (when (and selected (boundp 'vertico--candidates))
-                    (let ((pos (seq-position vertico--candidates selected)))
-                      (when pos
-                        (setq vertico--index pos)
-                        (when start
-                          (setq vertico--start
-                                (min (max 0 start)
-                                     (max 0 (- (length vertico--candidates)
-                                               (or (bound-and-true-p vertico-count) 1))))))
-                        (vertico--exhibit)))))
-              (setq daemonctl--debug-depth
-                    (1- daemonctl--debug-depth))))))
-       ((get-buffer-window "*Completions*" t)
-        ;; stock UI: re-render the *Completions* buffer in place
-        (ignore-errors (minibuffer-completion-help)))))))
+    ;; GOTCHA: the UI update runs with the minibuffer WINDOW selected, not
+    ;; just with its buffer current.  Vertico is written to run from
+    ;; `post-command-hook', i.e. always with the minibuffer window
+    ;; selected, and its sizing routine depends on exactly that:
+    ;; `vertico--window-width' is
+    ;;   (cl-loop for win in (get-buffer-window-list)
+    ;;            minimize (window-width win))
+    ;; -- a MINIMUM over the windows of the SELECTED FRAME that display
+    ;; the minibuffer buffer.  From a sentinel/timer the selected frame can
+    ;; be a client frame with no window on this minibuffer, the list comes
+    ;; back EMPTY, and `cl-loop ... minimize' then yields nil: `(- nil 4)'
+    ;; signals
+    ;;   (wrong-type-argument number-or-marker-p nil)
+    ;; which Emacs reports against whatever command runs next, i.e.
+    ;;   Error in post-command-hook (vertico--exhibit): ...
+    ;; (verified on Emacs 30.2: an empty `minimize' is nil, and `-', `*'
+    ;; and `<' on that nil all signal this error).  `with-selected-window'
+    ;; saves and restores the selected window of EVERY frame plus the
+    ;; current buffer, so nothing changes for the user.
+    (with-selected-window mb
+      (with-current-buffer (window-buffer mb)
+        (cond
+         ((fboundp 'vertico--exhibit)
+          ;; GOTCHA: vertico CACHES the candidate list.  `vertico--exhibit'
+          ;; re-renders, but only RE-QUERIES the completion table when the
+          ;; minibuffer INPUT changed; with a frozen input the display
+          ;; keeps the stale candidates forever -- the cache gets fresh
+          ;; answers but the list never repaints (this is exactly the
+          ;; "first open stale, second open correct" bug: the next
+          ;; `daemonctl' call rebuilds from the now-fresh cache).
+          ;; `vertico--input' is the "recompute me" protocol (the same one
+          ;; consult and embark use): setting it and exhibiting rebuilds
+          ;; the candidates from the live list.
+          ;;
+          ;; SYNC-NOTE: `vertico--exhibit' calls the completion table,
+          ;; which is `daemonctl--completion-table' -- DAEMONCTL CODE.
+          ;; Anything re-entrant here (a sentinel firing under exhibit's
+          ;; sit-for, a hook) hits the re-entrancy guard above and is
+          ;; dropped instead of recursing.
+          ;;
+          ;; DO NOT WRITE VERTICO'S OTHER INTERNALS.  Vertico's invariants
+          ;; are `vertico--total' == (length vertico--candidates) and
+          ;; `vertico--index' an INTEGER in [-1, total-1]; a nil in either
+          ;; one is exactly
+          ;;   Error in post-command-hook (vertico--exhibit):
+          ;;   (wrong-type-argument number-or-marker-p nil)
+          ;; because `vertico--compute-scroll' does `(- vertico--index ...)'
+          ;; and `vertico--format-candidate' does `(= index vertico--index)'.
+          ;; An earlier revision remembered a "viewport start" in a
+          ;; variable named `vertico--start', which vertico does not have
+          ;; (it is `vertico--scroll'): that wrote a stray global, and the
+          ;; same shape -- one of those numbers left nil -- reproduces the
+          ;; error above.  The viewport is not restored here at all:
+          ;; `vertico--compute-scroll' recomputes it from `vertico--index'
+          ;; on every exhibit, so keeping the highlighted candidate fixed
+          ;; keeps the scroll position meaningful for free.
+          ;; A failure here must never escape: this runs from a sentinel or
+          ;; a timer, and an unhandled error there is reported later, by the
+          ;; next command, as "Error in post-command-hook (vertico--exhibit)"
+          ;; -- which points at the wrong place entirely.  Swallow it, but
+          ;; LEAVE A TRACE (stderr, see `daemonctl-debug') so the next
+          ;; occurrence can be diagnosed instead of guessed at.
+          (condition-case err
+              (progn
+                (setq daemonctl--debug-depth (1+ daemonctl--debug-depth))
+                (let ((selected (and (fboundp 'vertico--candidate)
+                                     (ignore-errors (vertico--candidate)))))
+                  (unwind-protect
+                      (progn
+                        (setq vertico--input nil)
+                        (vertico--exhibit)
+                        ;; restore the highlight only when vertico's state is
+                        ;; consistent AND the candidate really is in range
+                        (when (and selected
+                                   (boundp 'vertico--candidates)
+                                   (boundp 'vertico--total)
+                                   (integerp vertico--total)
+                                   (integerp vertico--index))
+                          (let ((pos (seq-position vertico--candidates selected)))
+                            (when (and (integerp pos)
+                                       (>= pos 0)
+                                       (< pos vertico--total))
+                              (setq vertico--index pos)
+                              (vertico--exhibit)))))
+                    (setq daemonctl--debug-depth
+                          (1- daemonctl--debug-depth)))))
+            (error
+             (daemonctl--dlog "redraw: vertico exhibit FAILED: %S"
+                              (error-message-string err)))))
+         ((get-buffer-window "*Completions*" t)
+          ;; stock UI: re-render the *Completions* buffer in place
+          (ignore-errors (minibuffer-completion-help))))))))
 
 (defcustom daemonctl-line-buffer-name-width 12
   "Width of the buffer-name segment of the current-line column.
@@ -998,18 +1045,11 @@ client reports the Wayland display and the frame is native."
       (setq env (daemonctl--env-set (car cell) (cdr cell) env)))
     env))
 
-(defun daemonctl--attach (socket)
-  "Start an external emacsclient for the daemon listening on SOCKET.
-Runs with `daemonctl--client-environment', so the frame it asks
-the daemon for is created on the session's real (Wayland) display."
-  (let ((process-environment (daemonctl--client-environment)))
-    (call-process-shell-command
-     (format "%s -n -c -s %s &"
-             (shell-quote-argument daemonctl-emacsclient)
-             (shell-quote-argument socket))
-     nil 0)))
-
-
+;; NOTE: `daemonctl--attach' lives further down, next to
+;; `daemonctl--spawn-client' and the attach VERIFICATION (which needs
+;; `daemonctl--async-call').  A second, older copy used to sit right
+;; here -- it was shadowed by the later definition, so it was dead code
+;; that only produced a "defined multiple times" byte-compile warning.
 (defvar daemonctl--live-cands nil
   "Current candidate display strings for the live-updating table.
 Refreshed periodically by `daemonctl--live-refresh' while the
@@ -1663,7 +1703,15 @@ the guard itself cannot tell you."
         (when (and spec (daemonctl--face-spec-broken-p spec))
           (daemonctl--message "daemonctl: POISONED STORE of %s %s by %S %S\n%s"
                               face prop orig args
-                              (ignore-errors (backtrace-to-string 40))))))))
+                              ;; GOTCHA: `backtrace-to-string' takes a
+                              ;; FRAMES list, not a depth -- a number
+                              ;; signals (wrong-type-argument sequencep
+                              ;; 40), and the whole notification was
+                              ;; swallowed by `ignore-errors'.
+                              (require 'backtrace)
+                              (ignore-errors
+                                (backtrace-to-string
+                                 (backtrace-get-frames 'daemonctl)))))))))
 
 (defun daemonctl--face-guard-enable ()
   "Install the face-height guard, once per session."
