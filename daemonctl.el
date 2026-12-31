@@ -158,12 +158,122 @@ an integer (seconds) or nil -- use nil, not t, to disable."
   (expand-file-name
    (format "desktop-%s.el" (daemonctl--desktop-name))
    daemonctl-desktop-dir))
+(defvar daemonctl-desktop-session nil
+  "Session snapshot of this daemon, saved INTO its desktop file.
+An alist of ((buf . BUFFER-NAME) (line . N) (text . LAST-LINE)
+(buffers . COUNT)), captured in `daemonctl--desktop-save' just
+before the file is written and stored by desktop.el itself via
+`desktop-globals-to-save' -- one file, no sidecar, and the
+autosave keeps it current for free.  Read back by
+`daemonctl--stopped-session' when listing stopped daemons.
+GOTCHA: desktop.el evals the desktop file, so this variable is
+reset to the saved alist on every restore; a live daemon always
+overwrites it again before saving, never trusting the restored
+value as its own snapshot.")
+
+(defun daemonctl--session-snapshot ()
+  "Return the `daemonctl-desktop-session' alist for this daemon now.
+Mirrors `daemonctl-server-status' (newest client frame's buffer,
+falling back to the MRU file buffer), which is what makes the
+STOPPED daemon's row look exactly like a LIVE one in the list.
+Buffers in the desktop file are counted with a string scan of the
+saved file -- `(desktop-create-buffer' occurs once per saved
+buffer; no parsing of the Lisp involved."
+  (let* ((client-frames
+          (seq-filter (lambda (f) (frame-parameter f 'client))
+                      (frame-list)))
+         (frame (car (last client-frames)))
+         (frame-buf (and frame
+                         (window-buffer (frame-selected-window frame))))
+         (buf (if (and frame-buf
+                       (not (string-prefix-p " " (buffer-name frame-buf))))
+                  frame-buf
+                (or (seq-find
+                     (lambda (b)
+                       (and (buffer-file-name b)
+                            (not (string-prefix-p " " (buffer-name b)))))
+                     (buffer-list))
+                    (current-buffer)))))
+    (with-current-buffer buf
+      (list (cons 'buf (buffer-name))
+            (cons 'line (line-number-at-pos (point)))
+            (cons 'text (buffer-substring-no-properties
+                         (line-beginning-position)
+                         (min (line-end-position)
+                              (+ (line-beginning-position) 80))))
+            (cons 'buffers
+                  (let ((file (daemonctl--desktop-file)))
+                    (if (and (file-exists-p file)
+                             (file-readable-p file))
+                        (with-temp-buffer
+                          (insert-file-contents-literally file)
+                          (count-matches "^(desktop-create-buffer "))
+                      0)))))))
+
+(defun daemonctl--stopped-session (name)
+  "Return the saved session alist of stopped daemon NAME, or nil.
+Reads ONLY the head of NAME's desktop file, up to and including
+the Global section: `daemonctl-desktop-session' is add-to-list'ed
+onto `desktop-globals-to-save', so desktop.el writes it FIRST in
+that section -- the scan stops at the Buffer section and never
+touches the (potentially huge) buffer list.  No full-file parse.
+HEAD window is 256KB, not a few KB: at kill time
+`desktop-restore-frames' is t and desktop.el writes the
+`desktop-saved-frameset' sexp BEFORE the globals -- with many
+buffers/windows per frame that frameset alone can exceed a small
+head, hiding the session setq behind it (the columns would come
+out empty for exactly the daemons with the richest sessions).
+Files saved by daemonctl versions without the snapshot carry no
+such line and yield nil -- the columns come out empty, which is
+the same graceful degradation as a live daemon with no answer yet."
+  (let ((file (expand-file-name (format "desktop-%s.el" name)
+                                daemonctl-desktop-dir)))
+    (when (and (file-exists-p file) (file-readable-p file))
+      (with-temp-buffer
+        (insert-file-contents-literally file nil 0 262144)
+        (goto-char (point-min))
+        (when (re-search-forward
+               "(setq daemonctl-desktop-session[ \t\n]+'?" nil t)
+          (ignore-errors (read (current-buffer))))))))
+
+(defun daemonctl--stopped-names ()
+  "Return the daemon names that have a desktop file but no live socket.
+The desktop directory is globbed for \"desktop-NAME.el\"; names
+with a listening socket right now are dropped, so the list never
+overlaps the live one.  Names are kept matching the socket-name
+charset: \"desktop-server.el.lock\"-style junk and the lock file
+itself cannot slip in."
+  (let* ((dir daemonctl-desktop-dir)
+         (live (daemonctl--list-sockets)))
+    (when (file-directory-p dir)
+      (seq-filter
+       (lambda (name) (not (member name live)))
+       (seq-map
+        (lambda (f) (substring f 8 (- (length f) 3)))
+        (seq-filter
+         (lambda (f)
+           (and (string-prefix-p "desktop-" f)
+                (string-suffix-p ".el" f)
+                (>= (length f) 11)
+                (string-match-p
+                 (concat "\\`" (daemonctl--socket-name-regexp) "\\'")
+                 (substring f 8 (- (length f) 3)))))
+         (directory-files dir)))))))
 
 (defun daemonctl--desktop-save (frames)
   "Save this daemon's desktop file.  FRAMES means include window layouts."
   (when (daemonp)
     (make-directory daemonctl-desktop-dir t)
     (require 'desktop)
+    ;; Session snapshot for the stopped-daemon list (`daemonctl-resume',
+    ;; C-u C-c a): captured BEFORE the save -- including autosave -- so
+    ;; desktop.el writes it into the desktop file's Global section via
+    ;; `desktop-globals-to-save'.  add-to-list PREPENDS, so our setq is
+    ;; the FIRST line of the Global section, ahead of kill-ring and the
+    ;; other big globals: a resume prompt reading only the file head
+    ;; always finds it.
+    (setq daemonctl-desktop-session (daemonctl--session-snapshot))
+    (add-to-list 'desktop-globals-to-save 'daemonctl-desktop-session)
     ;; desktop-restore-frames and desktop-base-file-name are global
     ;; special variables: they CANNOT be `let'-bound in a
     ;; lexical-binding file ("Defining as dynamic an already lexical
@@ -773,7 +883,13 @@ and from a sentinel/timer the current buffer is arbitrary."
     (cl-return-from daemonctl--redraw))
   (daemonctl--dlog "redraw: begin (%d cached lines)"
                    (hash-table-count daemonctl--line-cache))
-  (setq daemonctl--alist (daemonctl--daemons)
+  ;; Resume prompt: rebuild STOPPED candidates from the desktop
+  ;; files; live prompt: the live list.  Without the branch the first
+  ;; live-refresh tick after C-u C-c a replaced the stopped candidates
+  ;; with live rows (alist overwritten in place).
+  (setq daemonctl--alist (if daemonctl--resume-p
+                             (daemonctl--stopped-rows)
+                           (daemonctl--daemons))
         daemonctl--live-cands (mapcar #'car daemonctl--alist))
   (when-let ((mb (active-minibuffer-window)))
     ;; GOTCHA: the UI update runs with the minibuffer WINDOW selected, not
@@ -893,6 +1009,50 @@ The current line is padded/truncated to this width."
   :type 'natnum
   :group 'daemonctl)
 
+(defun daemonctl--column-stopped-line (name)
+  "The stopped-daemon variant of `daemonctl--column-current-line'.
+Reads the session snapshot that the daemon itself saved INTO its
+desktop file (`daemonctl-desktop-session', written on every save
+and autosave via `desktop-globals-to-save') -- no sidecar file, no
+round-trip, no parsing: a head-read + `read' of the Global
+section.  Same three segments, same faces, same widths as the
+live column, so live and stopped rows look identical.  A desktop
+file saved by an older daemonctl (or a SIGKILLed daemon: no save
+at all) has no snapshot -- nil, column comes out empty, the same
+graceful degradation as a live daemon whose query has not answered.
+NAME is the daemon name, not the socket path: stopped daemons
+have no socket, the name is the desktop file's identity.
+Buffers in the desktop file are counted by a string scan only
+when the snapshot lacks the count (very old files)."
+  (let* ((entry (gethash name daemonctl--stopped-cache 'missing))
+         (payload (if (eq entry 'missing)
+                      (daemonctl--stopped-session name)
+                    entry)))
+    (when (consp payload)
+      (let ((buf (alist-get 'buf payload))
+            (line (alist-get 'line payload))
+            (text (alist-get 'text payload))
+            (buffers (alist-get 'buffers payload)))
+        (concat
+         ;; segment 1: buffer name
+         (propertize
+          (truncate-string-to-width (or buf "")
+                                    daemonctl-line-buffer-name-width 0 ?\s)
+          'face 'font-lock-keyword-face)
+         " "
+         ;; segment 2: line number -- "lineno: N" like the live column
+         (truncate-string-to-width
+          (format "lineno: %d" (or line 0))
+          daemonctl-line-number-width 0 ?\s)
+         " "
+         ;; segment 3: the line text itself
+         (truncate-string-to-width (or text "")
+                                   daemonctl-line-text-width 0 ?\s)
+         ;; segment 4: saved-buffer count (live rows do not show it:
+         ;; the live count churns, the saved one is a useful fact)
+         (and (natnump buffers) (> buffers 0)
+              (format "  buffers: %d" buffers)))))))
+
 (defun daemonctl--column-current-line (socket)
   "Cached buffer name + line number + current line of daemon SOCKET.
 Returns one fixed-width row: buffer name padded to
@@ -989,6 +1149,55 @@ picked up within one tick.")
 (defun daemonctl--refresh-socket-cache ()
   "Re-run daemon discovery once and store it in `daemonctl--socket-cache'."
   (setq daemonctl--socket-cache (daemonctl--list-socket-paths)))
+
+(defvar daemonctl--stopped-cache nil
+  "Daemon name -> desktop-file session snapshot for stopped daemons.
+Filled once per prompt open by `daemonctl--refresh-stopped-cache'
+(one head-read per desktop file, see `daemonctl--stopped-session')
+so the stopped-daemon columns never re-read files on every redraw
+-- the live-refresh tick rebuilds candidates several times a
+second.  Lives only while the resume prompt is open, cleared by
+`daemonctl--stop-live-refresh' together with the socket cache.
+The sentinel value 'missing marks a name that has a desktop file
+but no readable snapshot: the column function falls back to the
+head-read ONCE, then gives up for the rest of the prompt's life.")
+
+(defvar daemonctl--resume-p nil
+  "Non-nil while the `daemonctl-resume' prompt is open.
+The live-refresh tick consults it: `daemonctl--redraw' rebuilds
+STOPPED-daemon candidates from the desktop files instead of the
+live list -- without this flag the first tick's
+`(setq daemonctl--alist (daemonctl--daemons))' overwrote the
+stopped candidates with live rows ~1s after the prompt opened
+(the resume list flashed to the live list, or to nothing).  Reset
+by `daemonctl--stop-live-refresh' together with the caches.")
+
+(defun daemonctl--stopped-rows ()
+  "Return the resume candidates as an alist (DISPLAY-ROW . NAME).
+One row per stopped daemon: the name padded to
+`daemonctl-socket-name-width' plus the snapshot columns of
+`daemonctl--format-stopped-column'.  Reads only
+`daemonctl--stopped-cache'/the desktop-file heads -- safe to call
+from a live-refresh tick or a redraw."
+  (mapcar (lambda (name)
+            (let ((row (propertize
+                        (concat
+                         (truncate-string-to-width
+                          name daemonctl-socket-name-width 0 ?\s)
+                         (mapconcat
+                          (lambda (s) (concat "  " s))
+                          (list (daemonctl--format-stopped-column name))
+                          ""))
+                        'daemonctl--name name)))
+              (cons row name)))
+          (daemonctl--stopped-names)))
+
+(defun daemonctl--refresh-stopped-cache ()
+  "Fill `daemonctl--stopped-cache' from the stopped daemons' desktop files."
+  (let ((table (make-hash-table :test 'equal)))
+    (dolist (name (daemonctl--stopped-names))
+      (puthash name (or (daemonctl--stopped-session name) 'missing) table))
+    (setq daemonctl--stopped-cache table)))
 
 (defun daemonctl--cached-socket-paths ()
   "Cached socket paths (see `daemonctl--socket-cache')."
@@ -1155,6 +1364,31 @@ and dies when its first client frame fails."
       ;; daemon is up -- attach right away, no second completion round needed
       (daemonctl--attach (expand-file-name name (daemonctl--socket-dir))))))
 
+(defun daemonctl--start-and-attach (name)
+  "Start daemon NAME headlessly and attach a client frame to it.
+The engine behind `daemonctl-resume' RET -- the SAME machinery as
+`daemonctl--new-daemon-at-top' minus the prompting: name already
+validated (it came from a desktop file name), socket conflict
+already resolved by the CALLER (a name that went live while the
+prompt was open is attached to, not re-started).  Display-related
+variables are stripped from the child environment so the daemon
+stays truly headless -- same rationale as the new-daemon path.
+The fresh daemon restores its desktop file on init
+(`daemonctl-desktop-restore-on-start'), which is the whole point
+of resuming."
+  (let ((process-environment
+         (seq-filter
+          (lambda (var)
+            (not (and (stringp var)
+                      (string-match-p
+                       "\\`\\(DISPLAY\\|WAYLAND_DISPLAY\\|GDK_BACKEND\\|XDG_SESSION_TYPE\\|QT_QPA_PLATFORM\\)\\(=\\|\\'\\)"
+                       var))))
+          process-environment)))
+    (start-process "daemonctl-resume" "*daemonctl*"
+                   daemonctl-emacs (concat "--daemon=" name)))
+  (when (daemonctl--wait-for-daemon name)
+    (daemonctl--attach (expand-file-name name (daemonctl--socket-dir)))))
+
 (defun daemonctl--live-refresh ()
   "Re-query the daemons and redraw the open completion UI.
 Runs on `daemonctl--live-timer' while the `daemonctl' minibuffer
@@ -1190,7 +1424,12 @@ max-lisp-eval-depth\".  Sentinels call the I/O-free
           ;; redraws (which fire 8+ times per second once queries
           ;; start answering).
           (daemonctl--refresh-socket-cache)
-          (daemonctl--query-lines-async)
+          ;; resume prompt: no line queries -- stopped daemons have no
+          ;; socket to ask, and the just-started daemon (RET already
+          ;; fired --start-and-attach) must not get extra emacsclient
+          ;; traffic while --wait-for-daemon polls its socket.
+          (unless daemonctl--resume-p
+            (daemonctl--query-lines-async))
           ;; redraw with whatever the cache currently holds
           (daemonctl--redraw))
       (setq daemonctl--refresh-busy nil))))
@@ -1209,11 +1448,29 @@ max-lisp-eval-depth\".  Sentinels call the I/O-free
     (cancel-timer daemonctl--live-timer)
     (setq daemonctl--live-timer nil))
   (setq daemonctl--live-cands nil
-        daemonctl--socket-cache nil))
+        daemonctl--socket-cache nil
+        daemonctl--stopped-cache nil
+        daemonctl--resume-p nil))
 
-;;;###autoload
 (defun daemonctl ()
   "Select an emacs daemon and open a new client frame for it.
+
+With \[universal-argument] (C-u C-c a) run `daemonctl-resume'
+instead: list the STOPPED daemons (their desktop files) and start
+the chosen one.  Plain form: RET opens a new emacsclient frame
+for the chosen daemon.  While the completion list is shown,
+\[daemonctl-new-daemon] starts a new daemon and
+\[daemonctl--kill-daemon] kills the one under point without
+leaving the minibuffer.  When no daemon is running, offer to
+start one."
+  (interactive)
+  (if current-prefix-arg
+      (daemonctl-resume)
+    (daemonctl--open-live)))
+
+(defun daemonctl--open-live ()
+  "The plain, live-daemon prompt (the old body of `daemonctl').
+Split out so `daemonctl' can dispatch on the prefix argument.
 
 RET (or any selection) opens a new emacsclient frame for the
 chosen daemon.  While the completion list is shown, \[daemonctl-new-daemon]
@@ -1241,10 +1498,6 @@ to start one."
                       (define-key minibuffer-local-map (kbd "M-c") #'daemonctl-new-daemon)
                       (define-key minibuffer-local-map (kbd "M-n") #'daemonctl-new-daemon)
                       (define-key minibuffer-local-map (kbd "M-k") #'daemonctl--kill-from-minibuffer)
-                      ;; in the *Completions* buffer: C-k kills the candidate
-                      ;; under point (see its docstring).  Harmless in other
-                      ;; completions' buffers: not daemon candidates -> message.
-                      (define-key completion-list-mode-map (kbd "M-k") #'daemonctl--kill-from-completions)
                       ;; live refresh: timer alive only while this minibuffer exists
                       (add-hook 'minibuffer-exit-hook #'daemonctl--stop-live-refresh)
                       ;; option A (2026-12-27): fire the first query
@@ -1282,6 +1535,152 @@ to start one."
         (if (equal socket (daemonctl--current-socket))
             (daemonctl--message "daemonctl: %s is the daemon this Emacs is already connected to; not attaching" (file-name-nondirectory socket))
           (daemonctl--attach socket))))))
+
+;;;###autoload
+(defun daemonctl-resume ()
+  "Select a STOPPED daemon and resume it: start + restore + attach.
+
+The candidates are the per-daemon desktop files in
+`daemonctl-desktop-dir' (\"desktop-NAME.el\") whose NAME has no
+live socket right now -- the daemons that were stopped and can be
+brought back.  Each row shows the session snapshot the daemon
+saved INTO its desktop file on its last save/autosave
+(`daemonctl-desktop-session'): buffer name, line, line text --
+the same columns the live list shows, from the same code path
+that captured them, so live and stopped rows look identical.
+
+RET starts `emacs --daemon=NAME' (which restores the desktop on
+init) and attaches a client frame.  If the daemon went live
+meanwhile (started from another terminal, or resumed from a
+second prompt), it is attached to, not re-started -- same
+behavior as the live list.
+
+\[daemonctl--kill-from-minibuffer] (M-k) here DELETES the desktop
+file of the selected candidate (with confirmation): a stopped
+daemon cannot be killed, so the same key cleans up its corpse.
+\[daemonctl-new-daemon] (M-n/M-c) still starts a brand-new
+daemon."
+  (interactive)
+  (setq daemonctl--debug-depth 0)
+  (daemonctl--dlog "daemonctl-resume: open, depth reset")
+  (setq daemonctl--resume-p t)
+  (daemonctl--refresh-stopped-cache)
+  (let* ((rows (daemonctl--stopped-rows))
+         (names (mapcar #'cdr rows)))
+    (when (null names)
+      (setq daemonctl--resume-p nil)
+      (user-error "No stopped emacs daemons (no desktop files without a live socket)"))
+    (setq daemonctl--alist rows)
+    (daemonctl--message "daemonctl-resume: candidates=%S" names)
+    (when-let ((choice
+                (minibuffer-with-setup-hook
+                    (lambda ()
+                      (define-key minibuffer-local-map (kbd "M-c") #'daemonctl-new-daemon)
+                      (define-key minibuffer-local-map (kbd "M-n") #'daemonctl-new-daemon)
+                      (define-key minibuffer-local-map (kbd "M-k") #'daemonctl--delete-from-minibuffer)
+                      (add-hook 'minibuffer-exit-hook #'daemonctl--stop-live-refresh)
+                      ;; no line queries here -- stopped daemons have no
+                      ;; socket to ask; the snapshot columns are static
+                      (daemonctl--start-live-refresh))
+                  (completing-read
+                   "resume emacs daemon: "
+                   (daemonctl--completion-table (mapcar #'car daemonctl--alist))
+                   nil t nil
+                   'daemonctl-history))))
+      (daemonctl--message "daemonctl-resume: choice=%S" choice)
+      (let ((name (or (get-text-property 0 'daemonctl--name choice)
+                      (and (string-match "[^[:space:][:cntrl:]]+" choice)
+                           (match-string 0 choice)))))
+        (cond
+         ;; went live meanwhile: attach, never re-start (also covers
+         ;; picking the daemon this Emacs itself is a client of)
+         ((member name (daemonctl--list-sockets))
+          (if (equal (expand-file-name name (daemonctl--socket-dir))
+                     (daemonctl--current-socket))
+              (daemonctl--message "daemonctl-resume: %s is this Emacs' own daemon; not attaching" name)
+            (daemonctl--attach (expand-file-name name (daemonctl--socket-dir)))))
+         (t
+          (daemonctl--start-and-attach name)))))))
+
+(defun daemonctl--format-stopped-column (name)
+  "The extra columns of stopped-daemon row NAME.
+Delegates to `daemonctl--column-stopped-line' (the snapshot
+reader); nil or error yields an empty string, row stays valid."
+  (or (ignore-errors
+        (daemonctl--column-stopped-line name))
+      ""))
+
+(defun daemonctl--delete-stopped-daemon (name)
+  "Delete stopped daemon NAME's desktop file, after confirmation.
+The M-k of `daemonctl-resume': a stopped daemon has nothing to
+kill, its whole existence is the desktop file -- removing it
+removes the daemon from the resume list forever."
+  (let ((file (expand-file-name (format "desktop-%s.el" name)
+                                daemonctl-desktop-dir)))
+    (when (y-or-n-p (format "Delete desktop file of stopped daemon %s (%s)? "
+                            name (file-name-nondirectory file)))
+      (condition-case err
+          (progn
+            (delete-file file)
+            ;; the row must leave the open resume list immediately:
+            ;; --redraw rebuilds `daemonctl--alist' from the cache, and
+            ;; a stale cache entry resurrects the deleted candidate at
+            ;; the next tick
+            (when daemonctl--stopped-cache
+              (remhash name daemonctl--stopped-cache))
+            (setq daemonctl--alist (seq-remove
+                                    (lambda (e) (equal (cdr e) name))
+                                    daemonctl--alist)
+                  daemonctl--live-cands (mapcar #'car daemonctl--alist))
+            (daemonctl--message "daemonctl: deleted %s" file)
+            (when (active-minibuffer-window)
+              (daemonctl--redraw)))
+        (error (daemonctl--message "daemonctl: delete failed: %s"
+                                   (error-message-string err)))))))
+
+(defun daemonctl--delete-from-minibuffer ()
+  "Delete the desktop file of the daemon selected by the minibuffer input.
+The `daemonctl-resume' counterpart of `daemonctl--kill-from-minibuffer':
+if the input is not an unambiguous stopped-daemon name, exit the
+completion minibuffer and ask explicitly."
+  (interactive)
+  (let ((target (daemonctl--selected-candidate)))
+    (daemonctl--message "daemonctl: M-k (resume) pressed, selected candidate=%S" target)
+    (if target
+        (run-at-time 0 nil #'daemonctl--delete-selected target)
+      (daemonctl--message "daemonctl: no unambiguous stopped daemon selected -- not deleting anything"))
+    ;; clear the input so finishing the minibuffer attaches nothing
+    (delete-minibuffer-contents)
+    (exit-minibuffer)))
+
+(defun daemonctl--delete-selected (target)
+  "Resolve resume candidate TARGET to a name and delete its desktop file."
+  (let ((name (or (get-text-property 0 'daemonctl--name target)
+                  (and (string-match "[^[:space:][:cntrl:]]+" target)
+                       (match-string 0 target))))
+        (live (daemonctl--list-sockets)))
+    (cond
+     ((and name (not (member name live)))
+      (daemonctl--delete-stopped-daemon name))
+     (name
+      (daemonctl--message "daemonctl: %s is RUNNING -- use the live list's M-k to kill it, not delete" name))
+     (t
+      (daemonctl--message "daemonctl: no stopped daemon in %S -- nothing deleted" target)))))
+
+(defun daemonctl--delete-from-completions ()
+  "Delete the stopped-daemon desktop file under point in *Completions*.
+The `daemonctl-resume' counterpart of
+`daemonctl--kill-from-completions': candidates carry the
+`daemonctl--name' text property instead of `daemonctl--socket'."
+  (interactive)
+  (let* ((cand (or (get-text-property (point) 'daemonctl--name)
+                   (get-text-property (point) 'completion--string)))
+         (name (and cand (file-name-nondirectory cand))))
+    (daemonctl--message "daemonctl: M-k in completions (resume), candidate=%S" name)
+    (if (and name (assoc name (mapcar (lambda (e) (cons (cdr e) (cdr e))) daemonctl--alist))
+             (not (member name (daemonctl--list-sockets))))
+        (daemonctl--delete-selected name)
+      (daemonctl--message "daemonctl: point is not on a stopped-daemon candidate -- not deleting anything"))))
 
 (defun daemonctl--resolve-socket (choice)
   "Resolve the CHOICE string from `completing-read' to a socket path.
@@ -1426,6 +1825,19 @@ candidate, nothing is killed."
     (if (and name (assoc name daemonctl--alist))
         (daemonctl--kill-daemon name)
       (daemonctl--message "daemonctl: point is not on a daemonctl candidate -- not killing anything"))))
+
+;;; ---------------------------------------------------------------
+;;; History / removed code
+;;;
+;;; `daemonctl--kill-from-completions' and
+;;; `daemonctl--delete-from-completions' (the M-k handlers for the
+;;; *Completions* buffer) were removed on purpose: the binding lived
+;;; in `completion-list-mode-map', which is GLOBAL -- after any
+;;; daemonctl prompt closed, M-k in every unrelated Completions buffer
+;;; still ran a kill/delete path, and live vs resume prompts fought
+;;; over the same key.  Under vertico the handlers were dead code
+;;; anyway (candidates lose their text properties there).  Do not
+;;; reintroduce a global `completion-list-mode-map' binding.
 
 (defconst daemonctl-kill-expression
   (concat "(progn"
