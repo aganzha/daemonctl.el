@@ -1599,15 +1599,23 @@ ATTRS is either a plist or (inside a defface spec) a list of plists."
               attrs))))
 
 (defun daemonctl--face-attrs-bad-p (attrs)
-  "Return non-nil when ATTRS carries a non-positive :height."
+  "Return non-nil when ATTRS carries a non-positive :height.
+ATTRS is a plist, a list of plists/display-requirements, or an
+atom.  GOTCHA: a `theme-face' spec contains display requirements
+like `(class color)' -- lists whose car is a SYMBOL, not a
+keyword.  Recursing into `(car attrs)' of such a list reaches the
+bare symbol `class' and (car 'class) signals
+wrong-type-argument.  Only descend into conses; every atom is
+trivially healthy."
   (catch 'bad
-    (cond
-     ((null attrs) nil)
-     ((keywordp (car attrs))
-      (let ((h (plist-get attrs :height)))
-        (when (and (numberp h) (<= h 0)) (throw 'bad t))))
-     (t (dolist (a attrs)
-          (when (daemonctl--face-attrs-bad-p a) (throw 'bad t)))))
+    (when (consp attrs)
+      (cond
+       ((keywordp (car attrs))
+        (let ((h (plist-get attrs :height)))
+          (when (and (numberp h) (<= h 0)) (throw 'bad t))))
+       (t (dolist (a attrs)
+            (when (and (consp a) (daemonctl--face-attrs-bad-p a))
+              (throw 'bad t))))))
     nil))
 
 (defun daemonctl--face-spec-broken-p (spec)
@@ -1708,10 +1716,16 @@ the guard itself cannot tell you."
                               ;; signals (wrong-type-argument sequencep
                               ;; 40), and the whole notification was
                               ;; swallowed by `ignore-errors'.
+                              ;; GOTCHA 2: `require' and the backtrace
+                              ;; rendering are EXPRESSIONS producing the
+                              ;; 5th argument -- they must sit inside the
+                              ;; argument list, not be appended as extra
+                              ;; arguments (wrong-number-of-arguments).
                               (require 'backtrace)
-                              (ignore-errors
-                                (backtrace-to-string
-                                 (backtrace-get-frames 'daemonctl)))))))))
+                              (or (ignore-errors
+                                    (backtrace-to-string
+                                     (backtrace-get-frames 'daemonctl)))
+                                  "")))))))
 
 (defun daemonctl--face-guard-enable ()
   "Install the face-height guard, once per session."
