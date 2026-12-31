@@ -985,7 +985,7 @@ and from a sentinel/timer the current buffer is arbitrary."
           ;; stock UI: re-render the *Completions* buffer in place
           (ignore-errors (minibuffer-completion-help))))))))
 
-(defcustom daemonctl-line-buffer-name-width 12
+(defcustom daemonctl-line-buffer-name-width 18
   "Width of the buffer-name segment of the current-line column.
 The buffer name is padded/truncated to this width.  Raise it if
 you use long buffer names."
@@ -1004,7 +1004,7 @@ The current line is padded/truncated to this width."
   :type 'natnum
   :group 'daemonctl)
 
-(defcustom daemonctl-socket-name-width 12
+(defcustom daemonctl-socket-name-width 16
   "Width of the daemon-name segment of each candidate row."
   :type 'natnum
   :group 'daemonctl)
