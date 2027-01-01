@@ -357,6 +357,33 @@ live file buffer from `buffer-list' (MRU order) and select it."
     (when buf
       (set-window-buffer nil buf))))
 
+(defun daemonctl--remember-client-buffer (&optional _frame)
+  "Remember the buffer the new client frame displays.
+Runs on `server-after-make-frame-hook' (the frame is selected when
+the hook runs, so `window-buffer' of the selected window is the
+new frame's display).  WITHOUT this, `daemonctl--last-client-buf'
+is only set lazily inside `daemonctl-server-status' -- i.e. only if
+a line QUERY happened to run while a client frame was attached,
+which the watcher's 1s ticks usually do -- but a daemon attached
+and detached between ticks memorizes nothing and its detached
+column collapses to the meaningless fallback row.  Set at frame
+creation: buffers outlive frames, so the memory stays valid for
+the detached status queries."
+  (let ((buf (window-buffer (selected-window)))
+        (name (buffer-name (window-buffer (selected-window)))))
+    ;; Do not memorize junk: at frame-creation time the new frame's
+    ;; selected window often still shows *scratch* (the file-buffer
+    ;; re-display of `daemonctl--select-last-buffer' and the desktop
+    ;; restore run AFTER this hook), and server internals (" *server*",
+    ;; hidden " "-prefixed buffers) are never what the user worked in.
+    ;; Option 2 (user decision): non-file buffers (magit, gptel
+    ;; in-memory, dired, ...) ARE memorized -- only hidden buffers and
+    ;; the explicit junk names are skipped.
+    (unless (or (string-prefix-p " " name)
+                (member name '("*scratch*" "*server*" "*Messages*")))
+      (setq daemonctl--last-client-buf buf)
+      (daemonctl--dlog "remember-client-buffer: now %S" daemonctl--last-client-buf))))
+
 (defun daemonctl--setup-frame-buffer ()
   "Install `daemonctl--select-last-buffer' in this daemon."
   (when (daemonp)
@@ -365,7 +392,12 @@ live file buffer from `buffer-list' (MRU order) and select it."
     ;; either way the hook runs with the new frame selected.
     (add-hook 'server-after-make-frame-hook
               (lambda (&optional _frame)
-                (daemonctl--select-last-buffer)))))
+                (daemonctl--select-last-buffer)))
+    ;; v7: memorize the displayed buffer at frame creation, not lazily
+    ;; inside the status query -- an attach/detach between watcher
+    ;; ticks would otherwise be forgotten.
+    (add-hook 'server-after-make-frame-hook
+              #'daemonctl--remember-client-buffer)))
 
 (add-hook 'after-init-hook #'daemonctl--setup-frame-buffer)
 
@@ -681,12 +713,20 @@ strings are appended to the candidate's display text, separated
 by two spaces, aligned in columns across all candidates."
   :type '(repeat function)
   :group 'daemonctl)
+(defvar daemonctl--last-client-buf nil
+  "Last buffer displayed by a client frame of this daemon.
+v7: buffers outlive their frames, so this is what the status query
+reports when the last client has DETACHED -- the column keeps
+showing the (growing) buffer the user was working in, instead of
+collapsing to the meaningless \" *server*\" row.  Re-validated with
+`buffer-live-p' on every query; set whenever a client frame exists.")
 
 (defun daemonctl-server-status ()
   "Server side (runs IN the daemon): status payload for the list column.
 Returns (BUFFER-NAME . (LINE-NO . CURRENT-LINE)): the name of
-the buffer displayed in the daemon's newest client frame, the
-number of its current line, and the first 80 chars of that line.
+the daemon's current buffer (the newest client frame's displayed
+buffer, or the last-seen one when detached -- see v7 below) and
+the buffer's LAST non-empty line (text + 1-based number).
 
 The query itself is ALWAYS just one call of this function
 (`daemonctl--line-query-string'); the wire protocol is frozen
@@ -696,6 +736,30 @@ self-printing Lisp object works: extend THIS function's return
 value freely and do any formatting on the CALLER side -- the
 query string never changes.
 
+v7 (2026-12-31 session) -- the column ALWAYS reports the LAST line of
+the buffer (last non-empty line: point-max backed up over trailing
+whitespace), attached AND detached.  User request: with gptel
+streaming, the buffer grows below a parked cursor, and the user wants
+to watch the tail, not the cursor.  When a client frame exists, the
+buffer is the newest client frame's displayed buffer; when the last
+client detached, the buffer is remembered in
+`daemonctl--last-client-buf' (buffers outlive their frames) -- this
+replaces the old MRU-file-buffer/current-buffer fallback, which
+collapsed to the meaningless (\" *server*\" 1 . \"\") on a frameless
+daemon with no file buffers.  Because the position is point-max-based
+(and re-read live on every query), a detached daemon's column
+still CLIMBS while the buffer grows -- dynamic, not frozen.
+v6 (superseded by v7) -- LINE-NO was WINDOW-POINT, not buffer point.
+A streaming buffer (gptel) moves the WINDOW's point
+(`set-window-point', see gptel-edit--follow-window) and deliberately
+NEVER the buffer's point (selecting the window would kill an open
+minibuffer), so buffer point froze at detach time while the window
+point kept following the stream -- the column only updated on the
+next attach, which made \"save\" look like the trigger.  v7 abandons
+the cursor entirely (last-line semantics), so the window-point
+freeze cannot happen anymore.  Kept as history: if the column ever
+needs \"what the user is looking at\" again, window-point is the
+right read, never buffer point.
 v3 lookup rationale: the daemon's own `current-buffer' is NOT
 what a client frame showed (frame-local state that dies with the
 frame), and the v2 MRU file-buffer heuristic went stale whenever
@@ -713,24 +777,43 @@ daemon is frameless (between clients)."
   (let* ((client-frames
           (seq-filter (lambda (f) (frame-parameter f 'client))
                       (frame-list)))
-         (frame (car (last client-frames)))
-         (frame-buf (and frame
-                         (window-buffer (frame-selected-window frame))))
-         (buf (if (and frame-buf
-                       (not (string-prefix-p " " (buffer-name frame-buf))))
-                  frame-buf
-                (or (seq-find
-                     (lambda (b)
-                       (and (buffer-file-name b)
-                            (not (string-prefix-p " " (buffer-name b)))))
-                     (buffer-list))
-                    (current-buffer)))))
+         (selwin (and client-frames
+                      (frame-selected-window (car (last client-frames)))))
+         (frame-buf (and selwin (window-buffer selwin)))
+         ;; v7: newest client frame's displayed buffer; remember it so
+         ;; the DETACHED daemon still names the right buffer (buffers
+         ;; outlive their frames).  The memory is re-validated on every
+         ;; query -- desktop restore or a kill can retire the buffer.
+         (buf (or (and frame-buf
+                       (not (member (buffer-name frame-buf)
+                                    '("*scratch*" "*server*" "*Messages*")))
+                       (not (string-prefix-p " " (buffer-name frame-buf)))
+                       frame-buf)
+                  (and (buffer-live-p daemonctl--last-client-buf)
+                       daemonctl--last-client-buf)
+                  (current-buffer))))
+    (daemonctl--dlog "server-status: client-frames=%S frame-buf=%S memory=%S"
+                     (length client-frames) frame-buf daemonctl--last-client-buf)
+    (when (and frame-buf
+               (not (member (buffer-name frame-buf)
+                            '("*scratch*" "*server*" "*Messages*")))
+               (not (string-prefix-p " " (buffer-name frame-buf))))
+      (setq daemonctl--last-client-buf frame-buf))
     (with-current-buffer buf
+      ;; v7: LAST non-empty line -- point-max, backed up over trailing
+      ;; whitespace (a newline-terminated buffer ends on an EMPTY line;
+      ;; gptel's own follow does the same backup, gptel-edit.el:2170-2173).
+      ;; The read is LIVE on every query, so the line climbs as the
+      ;; buffer grows -- attached or detached.
+      (goto-char (point-max))
+      (skip-chars-backward " \t\n\r\f")
+      (unless (bobp) (end-of-line 1))
       (cons (buffer-name)
             (cons (line-number-at-pos (point))
                   (buffer-substring-no-properties
                    (line-beginning-position)
-                   (min (line-end-position) (+ (line-beginning-position) 80))))))))
+                   (min (point-max)
+                        (+ (line-beginning-position) 80))))))))
 
 (defconst daemonctl--line-query-string
   "(daemonctl-server-status)"
@@ -835,16 +918,23 @@ waits on a daemon and C-g / ESC ESC ESC always work instantly."
                  ;; older daemon's bare line string / (string .
                  ;; string) pair) fails the shape test and is dropped.
                  (if (and (zerop (process-exit-status proc)) text)
-                     (condition-case nil
+                     (condition-case err
                          (let ((payload (read text)))
                            (if (and (consp payload)
                                     (stringp (car payload))
                                     (consp (cdr payload))
                                     (integerp (cadr payload))
                                     (stringp (cddr payload)))
-                               (puthash socket payload daemonctl--line-cache)
+                               (progn
+                                 (puthash socket payload daemonctl--line-cache)
+                                 (daemonctl--dlog "sentinel: cached %s -> %S" socket payload))
+                             (daemonctl--dlog "sentinel: SHAPE MISMATCH %s text=%S" socket text)
                              (remhash socket daemonctl--line-cache)))
-                       (error (remhash socket daemonctl--line-cache)))
+                       (error
+                        (daemonctl--dlog "sentinel: READ FAILED %s: %S text=%S" socket err text)
+                        (remhash socket daemonctl--line-cache)))
+                   (daemonctl--dlog "sentinel: DROP %s exit=%s text=%S"
+                                    socket (process-exit-status proc) text)
                    (remhash socket daemonctl--line-cache)))
                (when (buffer-live-p (process-buffer proc))
                  (kill-buffer (process-buffer proc)))
