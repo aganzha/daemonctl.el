@@ -700,10 +700,13 @@ used as-is."
              dir candidates daemons)
     (mapcar (lambda (name) (expand-file-name name dir)) names)))
 
-(defun daemonctl--list-sockets ()
-  "Return a list of daemon socket names (no directory part)."
-  (mapcar #'file-name-nondirectory (daemonctl--list-socket-paths)))
-
+(defvar daemonctl--last-client-buf nil
+  "Last buffer displayed by a client frame of this daemon.
+v8: buffers outlive their frames, so this is what the status query
+reports when the last client has DETACHED -- the column keeps
+showing the buffer the user was working in, instead of collapsing
+to the meaningless \" *server*\" row.  Re-validated with
+`buffer-live-p' on every query; set whenever a client frame exists.")
 (defcustom daemonctl-candidate-columns
   (list #'daemonctl--column-current-line)
   "Extra columns shown next to each daemon in the `daemonctl' list.
@@ -713,20 +716,13 @@ strings are appended to the candidate's display text, separated
 by two spaces, aligned in columns across all candidates."
   :type '(repeat function)
   :group 'daemonctl)
-(defvar daemonctl--last-client-buf nil
-  "Last buffer displayed by a client frame of this daemon.
-v7: buffers outlive their frames, so this is what the status query
-reports when the last client has DETACHED -- the column keeps
-showing the (growing) buffer the user was working in, instead of
-collapsing to the meaningless \" *server*\" row.  Re-validated with
-`buffer-live-p' on every query; set whenever a client frame exists.")
 
 (defun daemonctl-server-status ()
   "Server side (runs IN the daemon): status payload for the list column.
-Returns (BUFFER-NAME . (LINE-NO . CURRENT-LINE)): the name of
-the daemon's current buffer (the newest client frame's displayed
-buffer, or the last-seen one when detached -- see v7 below) and
-the buffer's LAST non-empty line (text + 1-based number).
+Returns (BUFFER-NAME . (LINE-NO . CURRENT-LINE)): the name of the
+daemon's current buffer (the newest client frame's displayed
+buffer, or the last-seen one when detached -- see v8 below) and
+the line at the cursor (text + 1-based number).
 
 The query itself is ALWAYS just one call of this function
 (`daemonctl--line-query-string'); the wire protocol is frozen
@@ -736,30 +732,28 @@ self-printing Lisp object works: extend THIS function's return
 value freely and do any formatting on the CALLER side -- the
 query string never changes.
 
-v7 (2026-12-31 session) -- the column ALWAYS reports the LAST line of
-the buffer (last non-empty line: point-max backed up over trailing
-whitespace), attached AND detached.  User request: with gptel
-streaming, the buffer grows below a parked cursor, and the user wants
-to watch the tail, not the cursor.  When a client frame exists, the
-buffer is the newest client frame's displayed buffer; when the last
-client detached, the buffer is remembered in
-`daemonctl--last-client-buf' (buffers outlive their frames) -- this
-replaces the old MRU-file-buffer/current-buffer fallback, which
-collapsed to the meaningless (\" *server*\" 1 . \"\") on a frameless
-daemon with no file buffers.  Because the position is point-max-based
-(and re-read live on every query), a detached daemon's column
-still CLIMBS while the buffer grows -- dynamic, not frozen.
-v6 (superseded by v7) -- LINE-NO was WINDOW-POINT, not buffer point.
-A streaming buffer (gptel) moves the WINDOW's point
-(`set-window-point', see gptel-edit--follow-window) and deliberately
-NEVER the buffer's point (selecting the window would kill an open
-minibuffer), so buffer point froze at detach time while the window
-point kept following the stream -- the column only updated on the
-next attach, which made \"save\" look like the trigger.  v7 abandons
-the cursor entirely (last-line semantics), so the window-point
-freeze cannot happen anymore.  Kept as history: if the column ever
-needs \"what the user is looking at\" again, window-point is the
-right read, never buffer point.
+v8 (2027-01-01 session, THE rule) -- the column ALWAYS reports the
+CURRENT LINE OF THE CURRENT BUFFER, at any circumstance, attached
+or detached.  The user's gptel setup follows the stream: after
+each response the cursor moves to the last line
+(`gptel-edit--install-response-following' moves WINDOW point), so
+\"line at the cursor\" IS the live tail of the response while it
+streams, and everywhere else it is simply what the user is
+looking at.  The read is therefore WINDOW-POINT of the newest
+client frame's selected window when a client frame exists, and
+the buffer's own point when detached (a buffer's point survives
+detach; window points do not -- that is exactly v6's old freeze
+lesson, applied in reverse: window-point is the right read
+ATTACHED, buffer point is the only thing that exists DETACHED).
+v7 is SUPERSEDED: it read the buffer TAIL (point-max) instead of
+the cursor, on the theory that the user parks the cursor while
+gptel streams below it -- wrong on both counts: the user's gptel
+FOLLOWS the stream (cursor == tail anyway), and outside gptel
+\"move cursor, column does not move\" made the column useless.
+v6 history (still true, one side of v8): gptel moves WINDOW point
+(`set-window-point', gptel-edit--follow-window) and deliberately
+NEVER buffer point, so the ATTACHED read must be window-point;
+a buffer-point read froze at attach time.
 v3 lookup rationale: the daemon's own `current-buffer' is NOT
 what a client frame showed (frame-local state that dies with the
 frame), and the v2 MRU file-buffer heuristic went stale whenever
@@ -772,15 +766,15 @@ forever and shows *scratch*), so a bare (car (last
 (frame-list))) returns \"\" after the last client disconnects --
 filter to frames with a `client' parameter (made by
 emacsclient), take the newest of those, and reject hidden
-\" \"-prefixed buffers; fall back to the MRU file buffer when the
-daemon is frameless (between clients)."
+\" \"-prefixed buffers; fall back to `daemonctl--last-client-buf'
+when the daemon is frameless (between clients)."
   (let* ((client-frames
           (seq-filter (lambda (f) (frame-parameter f 'client))
                       (frame-list)))
          (selwin (and client-frames
                       (frame-selected-window (car (last client-frames)))))
          (frame-buf (and selwin (window-buffer selwin)))
-         ;; v7: newest client frame's displayed buffer; remember it so
+         ;; v8: newest client frame's displayed buffer; remember it so
          ;; the DETACHED daemon still names the right buffer (buffers
          ;; outlive their frames).  The memory is re-validated on every
          ;; query -- desktop restore or a kill can retire the buffer.
@@ -791,29 +785,39 @@ daemon is frameless (between clients)."
                        frame-buf)
                   (and (buffer-live-p daemonctl--last-client-buf)
                        daemonctl--last-client-buf)
-                  (current-buffer))))
-    (daemonctl--dlog "server-status: client-frames=%S frame-buf=%S memory=%S"
-                     (length client-frames) frame-buf daemonctl--last-client-buf)
+                  (current-buffer)))
+         ;; v8: the position is the CURSOR.  Attached: window-point of
+         ;; the frame's selected window (gptel's follow moves it -- the
+         ;; column tracks the streaming response).  Detached: buffer
+         ;; point (windows are gone; buffer point is what survived).
+         (pos (if selwin
+                  (window-point selwin)
+                (with-current-buffer buf (point)))))
+    (daemonctl--dlog "server-status: client-frames=%S frame-buf=%S memory=%S pos=%S"
+                     (length client-frames) frame-buf daemonctl--last-client-buf pos)
     (when (and frame-buf
                (not (member (buffer-name frame-buf)
                             '("*scratch*" "*server*" "*Messages*")))
                (not (string-prefix-p " " (buffer-name frame-buf))))
       (setq daemonctl--last-client-buf frame-buf))
     (with-current-buffer buf
-      ;; v7: LAST non-empty line -- point-max, backed up over trailing
-      ;; whitespace (a newline-terminated buffer ends on an EMPTY line;
-      ;; gptel's own follow does the same backup, gptel-edit.el:2170-2173).
-      ;; The read is LIVE on every query, so the line climbs as the
-      ;; buffer grows -- attached or detached.
-      (goto-char (point-max))
-      (skip-chars-backward " \t\n\r\f")
-      (unless (bobp) (end-of-line 1))
-      (cons (buffer-name)
-            (cons (line-number-at-pos (point))
-                  (buffer-substring-no-properties
-                   (line-beginning-position)
-                   (min (point-max)
-                        (+ (line-beginning-position) 80))))))))
+      ;; OBSERVATION-ONLY (2027-01-01, do not regress): this query runs
+      ;; every tick, in ANY daemon buffer, with no prompt open.  The
+      ;; read computes the line with `goto-char', which MUTATES buffer
+      ;; point -- and `with-current-buffer' does not restore it, so
+      ;; every 1s tick yanked the daemon's cursor to that position
+      ;; ("cursor jumps to end of buffer in every buffer").
+      ;; `save-excursion' saves/restores point AND mark of the buffer
+      ;; current at entry (exactly `buf'); the status query must never
+      ;; leave buffer state behind.
+      (save-excursion
+        (goto-char (min (point-max) (max (point-min) pos)))
+        (cons (buffer-name)
+              (cons (line-number-at-pos (point))
+                    (buffer-substring-no-properties
+                     (line-beginning-position)
+                     (min (point-max)
+                          (+ (line-beginning-position) 80)))))))))
 
 (defconst daemonctl--line-query-string
   "(daemonctl-server-status)"
@@ -825,7 +829,6 @@ init, and `daemonctl--setup-frame-buffer'/kill hooks assume it
 too).  If a queried daemon lacks the function (foreign daemon),
 the query fails, the sentinel drops the cache entry and the
 column is empty -- same graceful degradation as before.
-
 Earlier revisions sent a hand-printed copy of the whole query
 sexp (`daemonctl--current-line-query-string'), which had to be
 kept in sync with the readable form by hand -- removed.  Never
@@ -1516,6 +1519,10 @@ max-lisp-eval-depth\".  Sentinels call the I/O-free
   ;; each nesting level re-queries and re-draws, a pile-up that ends
   ;; as a dead, C-g-proof session.  The `daemonctl--refresh-busy'
   ;; guard makes a re-entrant tick a no-op instead of a nest.
+  (daemonctl--dlog "tick-fired: timer=%S active-mb=%S busy=%S"
+                   (not (null daemonctl--live-timer))
+                   (and (active-minibuffer-window) t)
+                   daemonctl--refresh-busy)
   (if daemonctl--refresh-busy
       (daemonctl--dlog "tick: SKIPPED, previous tick still on the stack")
     (setq daemonctl--refresh-busy t)
@@ -1544,6 +1551,8 @@ max-lisp-eval-depth\".  Sentinels call the I/O-free
 (defun daemonctl--start-live-refresh ()
   "Start `daemonctl--live-timer' if `daemonctl-live-refresh' is set."
   (when (and daemonctl-live-refresh (null daemonctl--live-timer))
+    (daemonctl--dlog "start-live-refresh: ARMING timer (%ss)"
+                     daemonctl-live-refresh)
     (setq daemonctl--live-timer
           (run-with-timer daemonctl-live-refresh
                           daemonctl-live-refresh
@@ -1552,6 +1561,7 @@ max-lisp-eval-depth\".  Sentinels call the I/O-free
 (defun daemonctl--stop-live-refresh ()
   "Cancel `daemonctl--live-timer' and clear the live candidate list."
   (when daemonctl--live-timer
+    (daemonctl--dlog "stop-live-refresh: CANCELLING timer")
     (cancel-timer daemonctl--live-timer)
     (setq daemonctl--live-timer nil))
   (setq daemonctl--live-cands nil
