@@ -1047,20 +1047,37 @@ and from a sentinel/timer the current buffer is arbitrary."
           (condition-case err
               (progn
                 (setq daemonctl--debug-depth (1+ daemonctl--debug-depth))
-                (let ((selected (and (fboundp 'vertico--candidate)
-                                     (ignore-errors (vertico--candidate)))))
+                (let* ((selected (and (fboundp 'vertico--candidate)
+                                      (ignore-errors (vertico--candidate))))
+                       ;; Stable selection key: the daemon-name PREFIX
+                       ;; (fixed `daemonctl-socket-name-width' padding)
+                       ;; never changes when the live line text updates.
+                       ;; Matching by the WHOLE string never hit: the row
+                       ;; embeds the current line, a different string
+                       ;; every tick -- so neither vertico's own lock
+                       ;; (vertico.el:287-289, seq-position by whole
+                       ;; string) nor our restore found the candidate and
+                       ;; the highlight jumped back to the top on every
+                       ;; live update.
+                       (key (and selected
+                                 (substring selected
+                                            0 (min daemonctl-socket-name-width
+                                                   (length selected))))))
                   (unwind-protect
                       (progn
                         (setq vertico--input nil)
                         (vertico--exhibit)
                         ;; restore the highlight only when vertico's state is
                         ;; consistent AND the candidate really is in range
-                        (when (and selected
+                        (when (and key
                                    (boundp 'vertico--candidates)
                                    (boundp 'vertico--total)
                                    (integerp vertico--total)
                                    (integerp vertico--index))
-                          (let ((pos (seq-position vertico--candidates selected)))
+                          (let ((pos (seq-position
+                                      vertico--candidates key
+                                      (lambda (cand k)
+                                        (string-prefix-p k cand)))))
                             (when (and (integerp pos)
                                        (>= pos 0)
                                        (< pos vertico--total))
