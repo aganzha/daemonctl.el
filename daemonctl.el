@@ -700,6 +700,11 @@ used as-is."
              dir candidates daemons)
     (mapcar (lambda (name) (expand-file-name name dir)) names)))
 
+
+(defun daemonctl--list-sockets ()
+  "Return a list of daemon socket names (no directory part)."
+  (mapcar #'file-name-nondirectory (daemonctl--list-socket-paths)))
+
 (defvar daemonctl--last-client-buf nil
   "Last buffer displayed by a client frame of this daemon.
 v8: buffers outlive their frames, so this is what the status query
